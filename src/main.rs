@@ -1,4 +1,5 @@
 mod art;
+mod auto;
 mod creatures;
 mod growth;
 mod insights;
@@ -43,6 +44,23 @@ enum Command {
         /// What the amount counts, e.g. glasses (with --target)
         #[arg(short, long, requires = "target")]
         unit: Option<String>,
+        #[command(flatten)]
+        git: GitArgs,
+    },
+    /// Make a habit water itself from git commits (or stop, with --off)
+    Auto {
+        name: String,
+        #[command(flatten)]
+        git: GitArgs,
+        /// Stop auto-tracking (keeps everything already logged)
+        #[arg(long, conflicts_with_all = ["git", "git_root", "author", "backfill"])]
+        off: bool,
+    },
+    /// Water auto-tracked habits from your git commits now
+    Sync {
+        /// Only print when something changed
+        #[arg(short, long)]
+        quiet: bool,
     },
     /// Mark habits done, or add to a quantity habit (a name prefix is enough:
     /// `garden water read`)
@@ -98,11 +116,115 @@ enum Command {
     Status {
         #[arg(short, long, value_enum, default_value_t = Format::Emoji)]
         format: Format,
+        /// Sync auto-tracked habits first (runs git, so it is slower)
+        #[arg(long)]
+        sync: bool,
     },
     /// Remove a habit
     Remove { name: String },
     /// Print where the garden is stored
     Path,
+}
+
+/// Options for auto-tracking a habit from git commits.
+#[derive(clap::Args)]
+struct GitArgs {
+    /// Water this habit on days you commit to this repository (repeatable)
+    #[arg(long = "git", value_name = "REPO")]
+    git: Vec<String>,
+    /// Scan this folder's subfolders for repositories at every sync, e.g.
+    /// ~/code (repeatable)
+    #[arg(long, value_name = "DIR")]
+    git_root: Vec<String>,
+    /// Only count commits by this author (default: each repo's user.email)
+    #[arg(long)]
+    author: Option<String>,
+    /// Also water from the last N days of commits
+    #[arg(long, value_name = "DAYS")]
+    backfill: Option<u32>,
+}
+
+impl GitArgs {
+    fn is_set(&self) -> bool {
+        !self.git.is_empty() || !self.git_root.is_empty()
+    }
+
+    /// Check the paths and build the source.
+    fn source(&self) -> Result<model::Source> {
+        let mut repos = Vec::new();
+        for g in &self.git {
+            let p = auto::expand(g);
+            if !auto::is_repo(&p) {
+                bail!("{} is not a git repository", p.display());
+            }
+            repos.push(p);
+        }
+        let mut roots = Vec::new();
+        for r in &self.git_root {
+            let p = auto::expand(r);
+            if !p.is_dir() {
+                bail!("{} is not a folder", p.display());
+            }
+            roots.push(p);
+        }
+        Ok(model::Source::GitCommits {
+            repos,
+            roots,
+            author: self.author.clone(),
+        })
+    }
+
+    /// Attach the source to `habit`, moving its start back for a backfill.
+    fn attach(&self, habit: &mut Habit, today: NaiveDate) -> Result<()> {
+        habit.auto = Some(model::Auto {
+            source: self.source()?,
+            last_sync: None,
+        });
+        if let Some(days) = self.backfill {
+            habit.created = habit.created.min(today - Duration::days(days as i64));
+        }
+        Ok(())
+    }
+}
+
+/// Sync auto-tracked habits and report, optionally only on the habit named
+/// `only`. Returns whether anything changed.
+fn sync_and_report(garden: &mut Garden, today: NaiveDate, quiet: bool, only: Option<&str>) -> bool {
+    let reports = auto::sync(garden, today);
+    for r in reports.iter().filter(|r| only.is_none_or(|n| n == r.habit)) {
+        for w in &r.warnings {
+            eprintln!("garden: warning: {w}");
+        }
+        let days = r.newly_done.len();
+        if days > 0 {
+            let list: Vec<String> = r
+                .newly_done
+                .iter()
+                .map(|d| d.format("%a %-d %b").to_string())
+                .collect();
+            println!(
+                "Synced '{}' from git: watered {} day{} ({}).",
+                r.habit,
+                days,
+                if days == 1 { "" } else { "s" },
+                list.join(", ")
+            );
+        } else if !quiet {
+            println!(
+                "Synced '{}' from git: {} commit{} in {} repo{}, nothing new to water.",
+                r.habit,
+                r.commits,
+                if r.commits == 1 { "" } else { "s" },
+                r.repos,
+                if r.repos == 1 { "" } else { "s" }
+            );
+        }
+    }
+    if reports.is_empty() && !quiet {
+        println!("No auto-tracked habits. Try: garden auto code --git ~/code/my-project");
+    }
+    // last_sync moves even when nothing was watered, so always save.
+    !reports.is_empty()
 }
 
 #[derive(clap::Args)]
@@ -157,6 +279,7 @@ fn run_command(cmd: Command, today: NaiveDate) -> Result<()> {
             species,
             target,
             unit,
+            git,
         } => {
             if name.trim().is_empty() {
                 bail!("habit name can't be empty");
@@ -171,8 +294,11 @@ fn run_command(cmd: Command, today: NaiveDate) -> Result<()> {
             let species = species.unwrap_or_else(|| Species::for_name(&name));
             let (amount, parsed_unit) =
                 model::parse_target(target.as_deref().unwrap_or("")).map_err(anyhow::Error::msg)?;
-            let habit = Habit::new(&name, species, schedule, today)
+            let mut habit = Habit::new(&name, species, schedule, today)
                 .with_target(amount, unit.or(parsed_unit));
+            if git.is_set() {
+                git.attach(&mut habit, today)?;
+            }
             let goal = match (&habit.unit, habit.is_quantity()) {
                 (Some(u), _) => format!(", {} {u} a day", habit.target),
                 (None, true) => format!(", {} a day", habit.target),
@@ -182,8 +308,40 @@ fn run_command(cmd: Command, today: NaiveDate) -> Result<()> {
                 "Planted a {} for '{}' ({}{goal}).",
                 habit.species, habit.name, habit.schedule
             );
+            let auto_source = habit.auto.as_ref().map(|a| auto::describe(&a.source));
+            let name = habit.name.clone();
             garden.habits.push(habit);
+            if let Some(src) = auto_source {
+                println!("It waters itself from {src}.");
+                sync_and_report(&mut garden, today, false, Some(&name));
+            }
             storage::save(&garden)?;
+        }
+        Command::Auto { name, git, off } => {
+            let i = garden.find(&name).map_err(anyhow::Error::msg)?;
+            let h = &mut garden.habits[i];
+            if off {
+                if h.auto.take().is_some() {
+                    println!("'{}' is no longer auto-tracked. Its history stays.", h.name);
+                } else {
+                    println!("'{}' wasn't auto-tracked.", h.name);
+                }
+            } else {
+                if !git.is_set() {
+                    bail!("say where to look: --git <repo> or --git-root <folder>");
+                }
+                git.attach(h, today)?;
+                let src = auto::describe(&h.auto.as_ref().unwrap().source);
+                let name = h.name.clone();
+                println!("'{name}' now waters itself from {src}.");
+                sync_and_report(&mut garden, today, false, Some(&name));
+            }
+            storage::save(&garden)?;
+        }
+        Command::Sync { quiet } => {
+            if sync_and_report(&mut garden, today, quiet, None) {
+                storage::save(&garden)?;
+            }
         }
         Command::Water {
             names,
@@ -221,20 +379,37 @@ fn run_command(cmd: Command, today: NaiveDate) -> Result<()> {
             storage::save(&garden)?;
         }
         Command::Review { ago } => {
+            if sync_and_report(&mut garden, today, true, None) {
+                storage::save(&garden)?;
+            }
             println!(
                 "{}",
                 insights::to_text(&insights::render(&garden, today, ago))
             );
         }
         Command::Journal { name, days } => {
+            if sync_and_report(&mut garden, today, true, None) {
+                storage::save(&garden)?;
+            }
             let only = match name {
                 Some(n) => Some(garden.find(&n).map_err(anyhow::Error::msg)?),
                 None => None,
             };
             print_journal(&garden, only, today, days);
         }
-        Command::List => print_list(&garden, today),
-        Command::Status { format } => println!("{}", prompt_status(&garden, today, format)),
+        Command::List => {
+            if sync_and_report(&mut garden, today, true, None) {
+                storage::save(&garden)?;
+            }
+            print_list(&garden, today);
+        }
+        Command::Status { format, sync } => {
+            // Silent: anything else on stdout would end up in the prompt.
+            if sync && !auto::sync(&mut garden, today).is_empty() {
+                storage::save(&garden)?;
+            }
+            println!("{}", prompt_status(&garden, today, format));
+        }
         Command::Remove { name } => {
             let i = garden.find(&name).map_err(anyhow::Error::msg)?;
             let h = garden.habits.remove(i);
@@ -396,8 +571,9 @@ fn print_list(garden: &Garden, today: NaiveDate) {
         } else {
             "rest".into()
         };
+        let auto = if h.auto.is_some() { "  (git)" } else { "" };
         println!(
-            "{:<w$}  {:<9}  {:<14}  {:>7}  {:<9}  {todays}",
+            "{:<w$}  {:<9}  {:<14}  {:>7}  {:<9}  {todays}{auto}",
             h.name,
             h.species.to_string(),
             h.schedule.to_string(),

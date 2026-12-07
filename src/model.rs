@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use chrono::{NaiveDate, NaiveTime};
@@ -102,6 +103,38 @@ pub struct Habit {
     pub unit: Option<String>,
     #[serde(default)]
     pub log: BTreeMap<NaiveDate, Entry>,
+    /// Where the habit waters itself from, if anywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<Auto>,
+}
+
+/// An automatic source of completions for a habit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Auto {
+    pub source: Source,
+    /// The last day a sync covered; the next sync starts the day before, to
+    /// catch late commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync: Option<NaiveDate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Source {
+    /// Watered on days with git commits by you.
+    GitCommits {
+        /// Repositories to read.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        repos: Vec<PathBuf>,
+        /// Folders whose immediate subfolders are scanned for repositories at
+        /// every sync, so new projects are picked up.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        roots: Vec<PathBuf>,
+        /// Only count commits by this author (matched against "Name
+        /// <email>"); by default each repository's configured user.email.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
+    },
 }
 
 /// On-disk form, which also accepts the original format: a plain list of
@@ -118,6 +151,8 @@ struct HabitRepr {
     unit: Option<String>,
     #[serde(default)]
     log: BTreeMap<NaiveDate, Entry>,
+    #[serde(default)]
+    auto: Option<Auto>,
     #[serde(default)]
     completions: Vec<NaiveDate>,
 }
@@ -137,6 +172,7 @@ impl From<HabitRepr> for Habit {
             target,
             unit: r.unit,
             log,
+            auto: r.auto,
         }
     }
 }
@@ -158,6 +194,7 @@ impl Habit {
             target: 1,
             unit: None,
             log: BTreeMap::new(),
+            auto: None,
         }
     }
 

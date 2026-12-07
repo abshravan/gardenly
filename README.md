@@ -108,6 +108,40 @@ Marks made live also record the time the habit was finished, shown in the journa
 and the details panel. A future time-of-day view will build on this. In the TUI,
 `n` writes a note for the selected plant and `v` opens its journal.
 
+### Auto-tracked habits: git commits
+
+A habit can water itself on days you commit code:
+
+```bash
+garden add "Code" --git ~/code/my-project              # one repository
+garden add "Code" --git-root ~/code                    # every repo in ~/code
+garden add "Code" --git-root ~/code --backfill 30      # and count the last 30 days
+garden auto "Code" --git ~/code/other                  # make an existing habit auto-tracked
+garden auto "Code" --off                               # stop (history stays)
+garden sync                                            # sync now
+```
+
+* **What counts:** non-merge commits on any branch, authored by you. By default
+  "you" is each repository's `user.email`; `--author` overrides it.
+  `--git-root` folders are re-scanned at every sync, so new projects count
+  automatically.
+* **When it syncs:** when the TUI opens, every 5 minutes while it's open, and
+  before `list`, `review` and `journal`. `garden status` doesn't run git unless
+  you pass `--sync`, which keeps the prompt fast.
+* **Only ever adds:** a sync waters days and records the time of the commit
+  that did it, but never removes a manual mark. You can still water an
+  auto-tracked habit by hand, say on a day of code review with no commits.
+* **Quantity targets:** give the habit a target (`--target "3 commits"`) and it
+  counts commits per day instead of yes/no.
+
+To sync the moment you commit, add a post-commit hook to a repository. This
+overwrites any existing `post-commit` hook, so check first:
+
+```bash
+printf '#!/bin/sh\ngarden sync --quiet >/dev/null 2>&1 &\n' > .git/hooks/post-commit
+chmod +x .git/hooks/post-commit
+```
+
 ### Weekly review
 
 `garden review` (or `r` in the TUI) recaps a week. On Sundays it shows the week
@@ -238,7 +272,8 @@ Habits are stored as JSON in your platform data directory (on Linux,
 file, for example one kept in a synced folder. Writes are atomic.
 
 The file carries a format `version`. Version 2 stores a `log` per habit: for each
-day, the amount, any notes, and the time it was done. Files from earlier
+day, the amount, any notes, and the time it was done. Version 3 adds `auto`
+sources. Files from earlier
 versions, which stored a plain list of dates, are converted automatically when
 loaded and rewritten in the new format the next time you change something. If a
 file comes from a newer version of garden, it is refused rather than overwritten.
@@ -251,16 +286,16 @@ cargo test
 
 Growth, health, schedules and weather are pure functions of dates, so they are
 unit tested in `src/growth.rs`, `src/schedule.rs`, `src/creatures.rs`,
-`src/model.rs` (including loading the original file format), `src/journal.rs` and
-`src/insights.rs`.
+`src/model.rs` (including loading the original file format), `src/journal.rs`,
+`src/insights.rs` and `src/auto.rs`. The git tests create throwaway
+repositories, so `git` must be installed.
 
 ## Roadmap
 
 Done: flexible schedules, CLI logging, shell prompt widget, weather, day/night
 cycle, creatures as rewards, pests for neglect, quantity habits, journal notes
-with timestamps, tests for growth logic.
+with timestamps, weekly review, time-of-day heatmap, git auto-tracking, tests
+for growth logic.
 
-Also done: weekly review, time-of-day heatmap.
-
-Next ideas: auto-tracked habits (for example, git commits), a correlation finder,
-L-system procedural plants, and SSH visit mode.
+Next ideas: more auto-tracking sources (a notes folder, fitness exports), a
+correlation finder, L-system procedural plants, and SSH visit mode.

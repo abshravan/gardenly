@@ -12,6 +12,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, LineGauge, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::art;
+use crate::auto;
 use crate::creatures::{self, Visitors};
 use crate::growth::{self, Health, Weather};
 use crate::insights::{self, Tone};
@@ -24,6 +25,8 @@ const CELL_W: u16 = 15;
 /// Plant cells: border, an air row for creatures, 4 rows of plant, soil,
 /// name, streak, border.
 const CELL_H: u16 = 10;
+/// How often auto-tracked habits re-read git while the garden is open.
+const SYNC_EVERY: StdDuration = StdDuration::from_secs(5 * 60);
 /// Animation frame length.
 const FRAME: StdDuration = StdDuration::from_millis(200);
 
@@ -79,6 +82,7 @@ struct App {
     columns: usize,
     quit: bool,
     started: Instant,
+    last_sync: Option<Instant>,
 }
 
 impl App {
@@ -104,8 +108,12 @@ fn event_loop(terminal: &mut DefaultTerminal, garden: Garden) -> Result<()> {
         columns: 1,
         quit: false,
         started: Instant::now(),
+        last_sync: None,
     };
     while !app.quit {
+        if app.last_sync.is_none_or(|t| t.elapsed() >= SYNC_EVERY) {
+            sync(&mut app)?;
+        }
         terminal.draw(|f| draw(f, &mut app))?;
         // Wake up every frame to animate creatures and keep the clock current.
         if event::poll(FRAME)?
@@ -116,6 +124,26 @@ fn event_loop(terminal: &mut DefaultTerminal, garden: Garden) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Water auto-tracked habits from git; say so in the footer if it did.
+fn sync(app: &mut App) -> Result<()> {
+    app.last_sync = Some(Instant::now());
+    let reports = auto::sync(&mut app.garden, today());
+    if reports.is_empty() {
+        return Ok(());
+    }
+    let watered: Vec<String> = reports
+        .iter()
+        .filter(|r| !r.newly_done.is_empty())
+        .map(|r| format!("{} ({})", r.habit, r.newly_done.len()))
+        .collect();
+    if !watered.is_empty() {
+        app.message = Some(format!("Watered from git: {}.", watered.join(", ")));
+    } else if let Some(w) = reports.iter().flat_map(|r| &r.warnings).next() {
+        app.message = Some(format!("git: {w}"));
+    }
+    storage::save(&app.garden)
 }
 
 fn today() -> NaiveDate {
@@ -959,6 +987,12 @@ fn draw_details(f: &mut Frame, area: Rect, app: &App, today: NaiveDate) {
     });
     if creatures::has_bird(&st) {
         hint.push_str(" A bird has nested here.");
+    }
+    if let Some(a) = &h.auto {
+        hint.push_str(&format!(
+            " Waters itself from {}.",
+            auto::describe(&a.source)
+        ));
     }
     if creatures::attracts_bees(&st) {
         hint.push_str(" Its blooms attract bees.");

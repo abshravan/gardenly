@@ -9,9 +9,11 @@ use anyhow::{Context, Result, bail};
 use crate::model::Garden;
 
 /// File format written by this version. 1 stored plain `completions` dates;
-/// 2 stores a `log` of entries with amounts, notes and times. Older files
-/// still load: the habit deserializer converts them.
-pub const FORMAT_VERSION: u32 = 2;
+/// 2 stores a `log` of entries with amounts, notes and times; 3 adds `auto`
+/// sources such as git commits. Older files still load: the habit
+/// deserializer converts them. Older binaries refuse newer files instead of
+/// silently dropping fields they don't know.
+pub const FORMAT_VERSION: u32 = 3;
 
 #[derive(serde::Serialize)]
 struct File<'a> {
