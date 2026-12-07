@@ -106,6 +106,23 @@ pub struct Habit {
     /// Where the habit waters itself from, if anywhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<Auto>,
+    /// Breaks (vacation, illness): paused days count as rest days.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pauses: Vec<Pause>,
+}
+
+/// A break from a habit, from `from` through `until` (open-ended if none).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pause {
+    pub from: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<NaiveDate>,
+}
+
+impl Pause {
+    pub fn covers(&self, d: NaiveDate) -> bool {
+        d >= self.from && self.until.is_none_or(|u| d <= u)
+    }
 }
 
 /// An automatic source of completions for a habit.
@@ -154,6 +171,8 @@ struct HabitRepr {
     #[serde(default)]
     auto: Option<Auto>,
     #[serde(default)]
+    pauses: Vec<Pause>,
+    #[serde(default)]
     completions: Vec<NaiveDate>,
 }
 
@@ -173,6 +192,7 @@ impl From<HabitRepr> for Habit {
             unit: r.unit,
             log,
             auto: r.auto,
+            pauses: r.pauses,
         }
     }
 }
@@ -195,6 +215,7 @@ impl Habit {
             unit: None,
             log: BTreeMap::new(),
             auto: None,
+            pauses: Vec::new(),
         }
     }
 
@@ -207,6 +228,68 @@ impl Habit {
     /// A habit measured in amounts rather than yes/no.
     pub fn is_quantity(&self) -> bool {
         self.target > 1 || self.unit.is_some()
+    }
+
+    /// Whether the habit is on a break that day.
+    pub fn paused_on(&self, date: NaiveDate) -> bool {
+        self.pauses.iter().any(|p| p.covers(date))
+    }
+
+    /// The break covering `date`, if any.
+    pub fn pause_on(&self, date: NaiveDate) -> Option<&Pause> {
+        self.pauses.iter().find(|p| p.covers(date))
+    }
+
+    /// Whether the habit is expected on `date`: scheduled and not paused.
+    /// (For N-per-week habits every unpaused day is eligible.)
+    pub fn expects(&self, date: NaiveDate) -> bool {
+        self.schedule.is_scheduled(date) && !self.paused_on(date)
+    }
+
+    /// Start a break on `from` (through `until`, or until resumed). Replaces
+    /// any break still going on or after `from`.
+    pub fn pause(&mut self, from: NaiveDate, until: Option<NaiveDate>) {
+        self.end_pauses(from);
+        self.pauses.push(Pause { from, until });
+        self.pauses.sort_by_key(|p| p.from);
+    }
+
+    /// End breaks from `day` on: ones that started earlier now end the day
+    /// before, later ones are dropped. Returns whether anything changed.
+    pub fn end_pauses(&mut self, day: NaiveDate) -> bool {
+        let before = self.pauses.clone();
+        self.pauses.retain(|p| p.from < day);
+        for p in &mut self.pauses {
+            if p.until.is_none_or(|u| u >= day) {
+                p.until = day.pred_opt();
+            }
+        }
+        self.pauses != before
+    }
+
+    /// Change the daily target (and unit). Each past day keeps whether it was
+    /// done: a yes/no habit's done days become full days of a new quantity
+    /// habit, and a quantity habit turned yes/no keeps its full days as done
+    /// (partial progress can't be shown as yes/no). Between two quantity
+    /// targets, amounts are real measurements and are kept as they are.
+    pub fn retarget(&mut self, target: u32, unit: Option<String>) {
+        let old = self.target;
+        let was_quantity = self.is_quantity();
+        self.target = target.max(1);
+        self.unit = unit.filter(|u| !u.trim().is_empty());
+        let now_quantity = self.is_quantity();
+        let new = self.target;
+        for e in self.log.values_mut() {
+            match (was_quantity, now_quantity) {
+                (false, true) if e.amount >= old => e.amount = new,
+                (true, false) => e.amount = u32::from(e.amount >= old),
+                _ => {}
+            }
+            if e.amount < new {
+                e.done_at = None;
+            }
+        }
+        self.log.retain(|_, e| e.amount > 0 || !e.notes.is_empty());
     }
 
     pub fn amount_on(&self, date: NaiveDate) -> u32 {
@@ -279,6 +362,15 @@ impl Habit {
         }
     }
 
+    /// "8 glasses a day" or "8 a day" for a quantity habit.
+    pub fn goal(&self) -> Option<String> {
+        match (&self.unit, self.is_quantity()) {
+            (Some(u), _) => Some(format!("{} {u} a day", self.target)),
+            (None, true) => Some(format!("{} a day", self.target)),
+            _ => None,
+        }
+    }
+
     /// "3/8 glasses", "3/8" or "done"/"not done" for a plain habit.
     pub fn progress(&self, date: NaiveDate) -> String {
         let amount = self.amount_on(date);
@@ -302,7 +394,7 @@ impl Habit {
 /// Parse a target like "8", "8 glasses" or "20 pages" into an amount and unit.
 pub fn parse_target(s: &str) -> Result<(u32, Option<String>), String> {
     let s = s.trim();
-    if s.is_empty() {
+    if s.is_empty() || s.eq_ignore_ascii_case("none") {
         return Ok((1, None));
     }
     let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
@@ -320,17 +412,51 @@ pub fn parse_target(s: &str) -> Result<(u32, Option<String>), String> {
 pub struct Garden {
     #[serde(default)]
     pub habits: Vec<Habit>,
+    /// Habits put away: kept with their history, out of the garden.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archived: Vec<Habit>,
 }
 
 impl Garden {
     /// Find a habit by exact (case-insensitive) name, then by unique prefix,
     /// then by unique substring, so `garden water read` finds "Reading".
     pub fn find(&self, query: &str) -> Result<usize, String> {
+        find_in(&self.habits, query)
+    }
+
+    /// The same, among archived habits.
+    pub fn find_archived(&self, query: &str) -> Result<usize, String> {
+        find_in(&self.archived, query).map_err(|e| e.replace("no habit", "no archived habit"))
+    }
+
+    /// Whether a habit (active or archived) already has this name.
+    pub fn name_taken(&self, name: &str) -> bool {
+        let name = name.trim();
+        self.habits
+            .iter()
+            .chain(&self.archived)
+            .any(|h| h.name.eq_ignore_ascii_case(name))
+    }
+}
+
+#[cfg(test)]
+impl Garden {
+    /// A garden of these habits (test helper).
+    pub fn of(habits: Vec<Habit>) -> Garden {
+        Garden {
+            habits,
+            ..Garden::default()
+        }
+    }
+}
+
+fn find_in(habits: &[Habit], query: &str) -> Result<usize, String> {
+    {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Err("empty habit name".into());
         }
-        let names: Vec<String> = self.habits.iter().map(|h| h.name.to_lowercase()).collect();
+        let names: Vec<String> = habits.iter().map(|h| h.name.to_lowercase()).collect();
         if let Some(i) = names.iter().position(|n| *n == q) {
             return Ok(i);
         }
@@ -341,7 +467,7 @@ impl Garden {
                 0 => continue,
                 1 => return Ok(hits[0]),
                 _ => {
-                    let list: Vec<_> = hits.iter().map(|&i| self.habits[i].name.as_str()).collect();
+                    let list: Vec<_> = hits.iter().map(|&i| habits[i].name.as_str()).collect();
                     return Err(format!(
                         "'{query}' matches several habits: {}",
                         list.join(", ")
@@ -359,12 +485,12 @@ mod tests {
 
     fn garden() -> Garden {
         let d = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        Garden {
-            habits: ["Reading", "Run", "Meditate"]
+        Garden::of(
+            ["Reading", "Run", "Meditate"]
                 .iter()
                 .map(|n| Habit::new(n, Species::Flower, Schedule::Daily, d))
                 .collect(),
-        }
+        )
     }
 
     #[test]
@@ -447,8 +573,71 @@ mod tests {
     }
 
     #[test]
+    fn retarget_keeps_each_day_done_or_not() {
+        let (a, b, c) = (day(5, 1), day(5, 2), day(5, 3));
+        // Yes/no -> 8 glasses: done days become full days.
+        let mut h = Habit::new("Water", Species::Fern, Schedule::Daily, a);
+        h.toggle(a, time(9, 0));
+        h.add_note(b, "forgot");
+        h.retarget(8, Some("glasses".into()));
+        assert_eq!((h.amount_on(a), h.done_on(a)), (8, true));
+        assert_eq!(h.log[&a].done_at, time(9, 0));
+        assert_eq!(h.amount_on(b), 0);
+        assert!(h.log.contains_key(&b)); // the note stays
+
+        // 8 -> 10 glasses: amounts are measurements; 8 is now partial.
+        h.add_amount(c, 10, time(20, 0));
+        h.retarget(10, Some("glasses".into()));
+        assert_eq!(
+            (h.amount_on(a), h.done_on(a), h.log[&a].done_at),
+            (8, false, None)
+        );
+        assert!(h.done_on(c));
+
+        // Quantity -> yes/no: full days stay done, partial ones are dropped.
+        h.retarget(1, None);
+        assert!(!h.is_quantity());
+        assert!(h.done_on(c) && !h.done_on(a));
+        assert!(!h.log.contains_key(&a));
+    }
+
+    #[test]
+    fn archive_lookups_and_names() {
+        let mut g = garden();
+        let read = g.habits.remove(0);
+        g.archived.push(read);
+        assert!(g.find("read").is_err());
+        assert_eq!(g.find_archived("read"), Ok(0));
+        assert!(
+            g.find_archived("run")
+                .unwrap_err()
+                .contains("no archived habit")
+        );
+        assert!(g.name_taken("READING") && g.name_taken("run"));
+        assert!(!g.name_taken("swim"));
+    }
+
+    #[test]
+    fn pause_and_resume() {
+        let mut h = garden().habits.remove(0);
+        h.pause(day(6, 10), None);
+        assert!(h.paused_on(day(6, 10)) && h.paused_on(day(9, 1)));
+        assert!(!h.expects(day(6, 12)) && h.expects(day(6, 9)));
+        // Pausing again replaces the open break instead of stacking.
+        h.pause(day(6, 12), Some(day(6, 20)));
+        assert_eq!(h.pauses.len(), 2);
+        assert_eq!(h.pauses[0].until, Some(day(6, 11)));
+        assert!(!h.paused_on(day(6, 21)));
+        // Resuming on the day a break starts removes it.
+        assert!(h.end_pauses(day(6, 12)));
+        assert_eq!(h.pauses.len(), 1);
+        assert!(!h.end_pauses(day(6, 12)));
+    }
+
+    #[test]
     fn parses_targets() {
         assert_eq!(parse_target(""), Ok((1, None)));
+        assert_eq!(parse_target("none"), Ok((1, None)));
         assert_eq!(parse_target("8"), Ok((8, None)));
         assert_eq!(parse_target(" 8 glasses "), Ok((8, Some("glasses".into()))));
         assert_eq!(parse_target("20pages"), Ok((20, Some("pages".into()))));

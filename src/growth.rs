@@ -1,7 +1,7 @@
 //! Growth and health are pure functions of a habit's log and today's
 //! date, which keeps them easy to test.
 
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{Duration, NaiveDate};
 
 use crate::model::{Garden, Habit};
 use crate::schedule::{Schedule, week_start};
@@ -90,10 +90,20 @@ pub fn stage(habit: &Habit) -> Stage {
 /// Number of completions needed in the week starting `monday`. The week the
 /// habit was created in only asks for as many days as were left in it.
 pub fn weekly_target(habit: &Habit, times: u8, monday: NaiveDate) -> usize {
-    let sunday = monday + Duration::days(6);
-    let first = habit.created.max(monday);
-    let available = (sunday - first).num_days() + 1;
-    (times as i64).min(available.max(0)) as usize
+    (times as usize).min(open_days(habit, monday, monday + Duration::days(6)))
+}
+
+/// Days in `from..=to` on which the habit existed and wasn't paused.
+fn open_days(habit: &Habit, from: NaiveDate, to: NaiveDate) -> usize {
+    let mut d = from.max(habit.created);
+    let mut n = 0;
+    while d <= to {
+        if !habit.paused_on(d) {
+            n += 1;
+        }
+        d += Duration::days(1);
+    }
+    n
 }
 
 fn completions_in_week(habit: &Habit, monday: NaiveDate) -> usize {
@@ -106,7 +116,7 @@ fn completions_in_week(habit: &Habit, monday: NaiveDate) -> usize {
 
 /// Whether the habit still needs doing today.
 pub fn due_today(habit: &Habit, today: NaiveDate) -> bool {
-    if habit.done_on(today) {
+    if habit.done_on(today) || habit.paused_on(today) {
         return false;
     }
     match habit.schedule {
@@ -114,7 +124,7 @@ pub fn due_today(habit: &Habit, today: NaiveDate) -> bool {
             let monday = week_start(today);
             completions_in_week(habit, monday) < weekly_target(habit, times, monday)
         }
-        ref s => s.is_scheduled(today),
+        _ => habit.expects(today),
     }
 }
 
@@ -184,11 +194,15 @@ fn streak_and_misses(kept: impl Iterator<Item = bool>) -> (u32, u32) {
 }
 
 /// Scheduled days from today back to creation. Today counts if done but
-/// never counts as a miss (the day isn't over). Rest days are skipped.
+/// never counts as a miss (the day isn't over). Rest days are skipped, and so
+/// are paused days unless the habit was done anyway.
 fn daily_streak(habit: &Habit, today: NaiveDate) -> (u32, u32) {
     let days = std::iter::successors(Some(today), |d| d.pred_opt())
         .take_while(|d| *d >= habit.created)
-        .filter(|d| habit.schedule.is_scheduled(*d))
+        .filter(|d| {
+            habit.expects(*d)
+                || (habit.schedule.is_scheduled(*d) && habit.paused_on(*d) && habit.done_on(*d))
+        })
         .filter(|d| *d != today || habit.done_on(today))
         .map(|d| habit.done_on(d));
     streak_and_misses(days)
@@ -201,13 +215,16 @@ fn weekly_streak(habit: &Habit, times: u8, today: NaiveDate) -> (u32, u32, bool)
     let this_monday = week_start(today);
     let target = weekly_target(habit, times, this_monday);
     let done = completions_in_week(habit, this_monday);
-    let days_left = 7 - today.weekday().num_days_from_monday() as usize; // incl. today
+    // Unpaused days left this week, including today.
+    let days_left = open_days(habit, today, this_monday + Duration::days(6));
     let behind = done < target && target - done > days_left;
     let current_met = done >= target && target > 0;
 
     let weeks = std::iter::successors(Some(this_monday), |m| Some(*m - Duration::days(7)))
         .take_while(|m| *m + Duration::days(6) >= habit.created)
         .filter(|m| *m != this_monday || current_met)
+        // A week paused throughout neither keeps nor breaks the streak.
+        .filter(|m| weekly_target(habit, times, *m) > 0)
         .map(|m| completions_in_week(habit, m) >= weekly_target(habit, times, m));
     let (streak, missed) = streak_and_misses(weeks);
     (streak, missed, behind)
@@ -236,11 +253,11 @@ pub fn weekly_consistency(garden: &Garden, today: NaiveDate) -> Option<f64> {
                 break;
             }
             let done = h.done_on(day);
-            if day == today && !done {
+            if (day == today && !done) || h.paused_on(day) {
                 continue;
             }
             window_days += 1.0;
-            if h.schedule.is_scheduled(day) {
+            if h.expects(day) {
                 sched_days += 1.0;
             }
             if done {
@@ -405,6 +422,51 @@ mod tests {
     }
 
     #[test]
+    fn paused_days_neither_count_nor_break_streaks() {
+        // Done Nov 30-Dec 2, away Dec 3-5, done Dec 6; checked on Dec 7.
+        let mut h = habit(
+            "daily",
+            d(11, 1),
+            &[d(11, 30), d(12, 1), d(12, 2), d(12, 6)],
+        );
+        assert_eq!(status(&h, d(12, 7)).streak, 1);
+        h.pause(d(12, 3), Some(d(12, 5)));
+        let s = status(&h, d(12, 7));
+        assert_eq!((s.streak, s.missed, s.health), (4, 0, Health::Healthy));
+        assert!(due_today(&h, d(12, 7)));
+        // Done on a paused day anyway: it still adds to the streak.
+        let mut busy = h.clone();
+        busy.complete(d(12, 4));
+        assert_eq!(status(&busy, d(12, 7)).streak, 5);
+
+        // An open-ended pause: not due, and no wilting however long it lasts.
+        h.pause(d(12, 7), None);
+        assert!(!due_today(&h, d(12, 7)));
+        assert_eq!(status(&h, d(12, 20)).health, Health::Healthy);
+        assert_eq!(status(&h, d(12, 20)).streak, 4);
+        // Resuming on Dec 20 makes Dec 20 a normal day again.
+        assert!(h.end_pauses(d(12, 20)));
+        assert!(due_today(&h, d(12, 20)));
+        assert_eq!(h.pauses.last().unwrap().until, Some(d(12, 19)));
+    }
+
+    #[test]
+    fn paused_days_shrink_weekly_targets() {
+        // 3/week, paused Thu-Sun: only Mon-Wed are open, so 3 is still the
+        // target; pause Wed too and two days do.
+        let mut h = habit("3/week", d(11, 1), &[d(11, 30), d(12, 1)]);
+        h.pause(d(12, 3), Some(d(12, 6)));
+        assert_eq!(weekly_target(&h, 3, d(11, 30)), 3);
+        h.pause(d(12, 2), Some(d(12, 6)));
+        assert_eq!(weekly_target(&h, 3, d(11, 30)), 2);
+        assert_eq!(status(&h, d(12, 7)).missed, 0);
+        // A week paused throughout is skipped by the weekly streak.
+        let mut h = habit("1/week", d(11, 1), &[d(11, 23), d(12, 7)]);
+        h.pause(d(11, 30), Some(d(12, 6)));
+        assert_eq!(status(&h, d(12, 7)).streak, 2);
+    }
+
+    #[test]
     fn stage_grows_with_completions() {
         let mut h = habit("daily", d(1, 1), &[]);
         let mut stages = vec![stage(&h)];
@@ -438,17 +500,11 @@ mod tests {
     fn weather_follows_consistency() {
         let today = d(12, 7);
         let all: Vec<_> = (0..7).map(|i| today - Duration::days(i)).collect();
-        let g = Garden {
-            habits: vec![habit("daily", d(11, 1), &all)],
-        };
+        let g = Garden::of(vec![habit("daily", d(11, 1), &all)]);
         assert_eq!(weather(&g, today), Weather::Sunny);
-        let g = Garden {
-            habits: vec![habit("daily", d(11, 1), &all[..3])],
-        };
+        let g = Garden::of(vec![habit("daily", d(11, 1), &all[..3])]);
         assert_eq!(weather(&g, today), Weather::Cloudy);
-        let g = Garden {
-            habits: vec![habit("daily", d(11, 1), &[])],
-        };
+        let g = Garden::of(vec![habit("daily", d(11, 1), &[])]);
         assert_eq!(weather(&g, today), Weather::Rainy);
         assert_eq!(weather(&Garden::default(), today), Weather::Sunny);
     }

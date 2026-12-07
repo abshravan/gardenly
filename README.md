@@ -22,15 +22,28 @@ Run `garden` with no arguments to open the garden.
 | -------------- | ----------------------------------- |
 | `←↑↓→` / `hjkl`| Move between plants                 |
 | `space`/`enter`| Water: mark done, or +1 for a quantity habit |
-| `-`            | Undo: unmark, or −1 for a quantity habit |
-| `n`            | Write a journal note for today      |
+| `-`            | Unwater: unmark, or −1 for a quantity habit |
+| `n`            | Write a journal note for the day    |
+| `[` / `]`      | Tend the previous / next day (catch up on a day you forgot) |
+| `t`            | Back to today                       |
+| `u` / `U`      | Undo / redo                         |
 | `v`            | View the plant's journal            |
 | `r`            | Weekly review (`←→` changes week)   |
 | `a`            | Plant a new habit                   |
+| `e`            | Edit the habit's name, schedule and target |
 | `s`            | Cycle the plant's species           |
+| `<` / `>`      | Move the plant left / right         |
+| `z` / `Z`      | Pause or resume this habit / the whole garden |
+| `A`            | Archive the plant, keeping its history |
 | `p`            | Switch between procedural and ASCII plants |
 | `d`            | Remove the plant (asks to confirm)  |
+| `?`            | All the keys                        |
 | `q` / `esc`    | Quit                                |
+
+With `[` you can go back up to a year: watering, unwatering and notes then apply
+to that day, its soil and mark show on each tile, and the plant panel highlights
+it in the four-week strip. Every change in the TUI can be undone with `u`,
+including deletes and archives.
 
 ### From the command line
 
@@ -48,6 +61,12 @@ garden water read --yesterday              # or --date 2026-12-01
 garden water read -m "ran 5k, felt great"  # with a journal note
 garden unwater read
 garden list                                # streaks and health
+garden edit read --rename "Reading" -s weekdays -t "20 pages"
+garden edit read -t none                   # back to a yes/no habit
+garden move gym 1                          # reorder: put gym first
+garden archive journal                     # put away, history kept
+garden list --archived
+garden unarchive journal
 garden remove journal
 garden path                                # where the data file lives
 ```
@@ -182,6 +201,19 @@ Today never counts as a miss: the day isn't over yet. A `3/week` habit is judged
 when the week ends. During the week it turns *thirsty* once there aren't enough
 days left to reach the target.
 
+### Pausing for a holiday or illness
+
+A paused habit neither grows nor wilts: paused days don't count as misses, and
+a `3/week` target shrinks to the days that are left in the week. If you do it
+anyway on a paused day, it still counts.
+
+```bash
+garden pause gym --for 7         # a week off, from today
+garden pause gym --until 2026-12-24
+garden pause                     # the whole garden, until you resume
+garden resume                    # everything, from today
+```
+
 ### Growth and health
 
 * **Size** comes from lifetime completions: seed → sprout (1) → young (3) →
@@ -278,7 +310,7 @@ file, for example one kept in a synced folder. Writes are atomic.
 
 The file carries a format `version`. Version 2 stores a `log` per habit: for each
 day, the amount, any notes, and the time it was done. Version 3 adds `auto`
-sources. Files from earlier
+sources. Version 4 adds `pauses` and the `archived` list. Files from earlier
 versions, which stored a plain list of dates, are converted automatically when
 loaded and rewritten in the new format the next time you change something. If a
 file comes from a newer version of garden, it is refused rather than overwritten.
@@ -300,7 +332,8 @@ repositories, so `git` must be installed.
 Done: flexible schedules, CLI logging, shell prompt widget, weather, day/night
 cycle, creatures as rewards, pests for neglect, quantity habits, journal notes
 with timestamps, weekly review, time-of-day heatmap, git auto-tracking,
-L-system procedural plants, tests for growth logic.
+L-system procedural plants, editing, pausing, archiving and reordering habits,
+tending past days, undo/redo, a help screen, tests for growth logic.
 
 Next ideas: SSH visit mode, more auto-tracking sources (a notes folder,
 fitness exports), and a correlation finder.

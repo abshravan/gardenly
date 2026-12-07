@@ -153,9 +153,7 @@ mod tests {
     #[test]
     fn butterfly_needs_everything_due_done() {
         let today = d(12, 7); // Monday
-        let mut g = Garden {
-            habits: vec![habit("a", today, 1), habit("b", today, 0)],
-        };
+        let mut g = Garden::of(vec![habit("a", today, 1), habit("b", today, 0)]);
         assert!(!visitors(&g, today).butterfly);
         g.habits[1].toggle(today, None);
         assert!(visitors(&g, today).butterfly);
@@ -173,9 +171,7 @@ mod tests {
     #[test]
     fn bees_need_three_healthy_blooms() {
         let today = d(12, 7);
-        let mut g = Garden {
-            habits: (0..2).map(|i| habit(&i.to_string(), today, 30)).collect(),
-        };
+        let mut g = Garden::of((0..2).map(|i| habit(&i.to_string(), today, 30)).collect());
         assert!(!visitors(&g, today).bees);
         // A blooming plant that has started wilting doesn't count...
         g.habits

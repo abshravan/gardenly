@@ -410,7 +410,7 @@ mod tests {
             },
             last_sync: None,
         });
-        let mut g = Garden { habits: vec![h] };
+        let mut g = Garden::of(vec![h]);
         let reports = sync(&mut g, today);
         let r = &reports[0];
         assert_eq!((r.repos, r.commits), (1, 2), "{r:?}");
@@ -449,7 +449,7 @@ mod tests {
             },
             last_sync: None,
         });
-        let mut g = Garden { habits: vec![h] };
+        let mut g = Garden::of(vec![h]);
         let r = &sync(&mut g, d(12, 7))[0];
         assert_eq!(r.repos, 0);
         assert_eq!(r.warnings.len(), 1);

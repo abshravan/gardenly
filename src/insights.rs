@@ -23,6 +23,8 @@ pub enum DayMark {
     Missed,
     /// Not scheduled, or an N-per-week habit's day off.
     Rest,
+    /// On a break.
+    Paused,
     /// Later than today, or before the habit existed.
     Blank,
 }
@@ -115,13 +117,15 @@ fn habit_week(
         if d < h.created || d > end {
             continue;
         }
-        let scheduled = h.schedule.is_scheduled(d);
+        let scheduled = h.expects(d);
         // Today is only expected once it's done: the day isn't over.
         if scheduled && !per_week && (d < today || h.done_on(d)) {
             expected += 1;
         }
         *mark = if h.done_on(d) {
             DayMark::Done
+        } else if h.paused_on(d) {
+            DayMark::Paused
         } else if h.amount_on(d) > 0 {
             DayMark::Partial
         } else if scheduled && !per_week && d != today {
@@ -156,7 +160,7 @@ fn weekday_rates(h: &Habit, today: NaiveDate, weeks: i64) -> [(u32, u32); 7] {
     let mut d = from;
     while d <= today {
         // Today only counts once it is done: the day isn't over.
-        if h.schedule.is_scheduled(d) && (d < today || h.done_on(d)) {
+        if h.expects(d) && (d < today || h.done_on(d)) {
             let r = &mut rates[d.weekday().num_days_from_monday() as usize];
             r.1 += 1;
             if h.done_on(d) {
@@ -314,6 +318,7 @@ pub fn render(garden: &Garden, today: NaiveDate, ago: Option<u32>) -> Vec<RLine>
                 DayMark::Partial => seg("◐", Tone::Warn),
                 DayMark::Missed => seg("·", Tone::Bad),
                 DayMark::Rest => seg("·", Tone::Dim),
+                DayMark::Paused => seg("‖", Tone::Dim),
                 DayMark::Blank => seg(" ", Tone::Plain),
             });
             line.push(seg(" ", Tone::Plain));
@@ -513,7 +518,7 @@ mod tests {
             h.toggle(date, None);
         }
         h.add_note(d(12, 2), "shipped it");
-        let g = Garden { habits: vec![h] };
+        let g = Garden::of(vec![h]);
         let r = review(&g, d(11, 30), d(12, 7));
         let hw = &r.habits[0];
         use DayMark::*;
@@ -527,7 +532,7 @@ mod tests {
     fn current_week_is_in_progress_and_today_is_not_a_miss() {
         let mut h = Habit::new("Read", Species::Flower, Schedule::Daily, d(11, 1));
         h.toggle(d(12, 7), None);
-        let g = Garden { habits: vec![h] };
+        let g = Garden::of(vec![h]);
         let r = review(&g, d(12, 7), d(12, 8));
         use DayMark::*;
         assert_eq!(
@@ -544,7 +549,7 @@ mod tests {
         let mut h = Habit::new("Gym", Species::Tree, "3/week".parse().unwrap(), d(11, 1));
         h.toggle(d(11, 30), None);
         h.toggle(d(12, 3), None);
-        let g = Garden { habits: vec![h] };
+        let g = Garden::of(vec![h]);
         let hw = &review(&g, d(11, 30), d(12, 7)).habits[0];
         assert_eq!((hw.kept, hw.expected), (2, 3));
         assert!(!hw.days.contains(&DayMark::Missed));
@@ -558,9 +563,7 @@ mod tests {
         }
         let mut wilted = Habit::new("B", Species::Fern, Schedule::Daily, d(11, 1));
         wilted.toggle(d(11, 30), None);
-        let g = Garden {
-            habits: vec![grew, wilted],
-        };
+        let g = Garden::of(vec![grew, wilted]);
         let r = review(&g, d(11, 30), d(12, 7));
         assert!(r.habits[0].grew());
         assert_eq!(
@@ -576,10 +579,28 @@ mod tests {
     }
 
     #[test]
+    fn paused_days_are_marked_and_not_expected() {
+        let mut h = Habit::new("Read", Species::Flower, Schedule::Daily, d(11, 1));
+        h.toggle(d(11, 30), None);
+        h.pause(d(12, 2), Some(d(12, 6)));
+        let g = Garden::of(vec![h]);
+        let hw = &review(&g, d(11, 30), d(12, 7)).habits[0];
+        use DayMark::*;
+        assert_eq!(
+            hw.days,
+            [Done, Missed, Paused, Paused, Paused, Paused, Paused]
+        );
+        assert_eq!((hw.kept, hw.expected), (1, 2));
+    }
+
+    #[test]
     fn habits_planted_after_the_week_are_left_out() {
-        let g = Garden {
-            habits: vec![Habit::new("New", Species::Fern, Schedule::Daily, d(12, 7))],
-        };
+        let g = Garden::of(vec![Habit::new(
+            "New",
+            Species::Fern,
+            Schedule::Daily,
+            d(12, 7),
+        )]);
         assert!(review(&g, d(11, 30), d(12, 7)).habits.is_empty());
     }
 
@@ -640,9 +661,7 @@ mod tests {
         }
         let mut untimed = Habit::new("Floss", Species::Fern, Schedule::Daily, d(11, 1));
         untimed.toggle(d(12, 1), None);
-        let text = to_text(&render_hours(&Garden {
-            habits: vec![timed, untimed],
-        }));
+        let text = to_text(&render_hours(&Garden::of(vec![timed, untimed])));
         assert!(
             text.contains("Read") && text.contains("usually around 10pm"),
             "{text}"

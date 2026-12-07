@@ -111,8 +111,54 @@ enum Command {
         #[arg(short, long, default_value_t = 30)]
         days: u32,
     },
+    /// Change a habit: name, schedule, target, unit or species. History is
+    /// kept; a new target keeps each past day done or not done.
+    Edit {
+        name: String,
+        /// New name
+        #[arg(long)]
+        rename: Option<String>,
+        /// New schedule: daily, weekdays, mon,wed,fri, 3/week, ...
+        #[arg(short, long)]
+        schedule: Option<Schedule>,
+        /// New daily target ("8 glasses"), or "none" for a yes/no habit
+        #[arg(short, long)]
+        target: Option<String>,
+        /// New unit for the amount
+        #[arg(short, long)]
+        unit: Option<String>,
+        /// New species
+        #[arg(long)]
+        species: Option<Species>,
+    },
+    /// Take a break: paused days count as rest days, so nothing wilts and
+    /// streaks survive. With no names, pauses the whole garden (vacation).
+    Pause {
+        names: Vec<String>,
+        /// Last day of the break (YYYY-MM-DD); default: until you resume
+        #[arg(long, conflicts_with = "days")]
+        until: Option<NaiveDate>,
+        /// Length of the break in days, starting today
+        #[arg(long = "for", value_name = "DAYS")]
+        days: Option<u32>,
+        /// First day of the break (default today)
+        #[arg(long)]
+        from: Option<NaiveDate>,
+    },
+    /// End a break from today. With no names, resumes the whole garden.
+    Resume { names: Vec<String> },
+    /// Put a habit away: it leaves the garden but keeps its history
+    Archive { name: String },
+    /// Bring an archived habit back
+    Unarchive { name: String },
+    /// Move a habit to another position in the garden (1 is first)
+    Move { name: String, position: usize },
     /// List habits with streaks and health
-    List,
+    List {
+        /// List archived habits instead
+        #[arg(long)]
+        archived: bool,
+    },
     /// One-line summary for a shell prompt
     Status {
         #[arg(short, long, value_enum, default_value_t = Format::Emoji)]
@@ -285,11 +331,7 @@ fn run_command(cmd: Command, today: NaiveDate) -> Result<()> {
             if name.trim().is_empty() {
                 bail!("habit name can't be empty");
             }
-            if garden
-                .habits
-                .iter()
-                .any(|h| h.name.eq_ignore_ascii_case(name.trim()))
-            {
+            if garden.name_taken(&name) {
                 bail!("there is already a habit called '{}'", name.trim());
             }
             let species = species.unwrap_or_else(|| Species::for_name(&name));
@@ -300,11 +342,7 @@ fn run_command(cmd: Command, today: NaiveDate) -> Result<()> {
             if git.is_set() {
                 git.attach(&mut habit, today)?;
             }
-            let goal = match (&habit.unit, habit.is_quantity()) {
-                (Some(u), _) => format!(", {} {u} a day", habit.target),
-                (None, true) => format!(", {} a day", habit.target),
-                _ => String::new(),
-            };
+            let goal = habit.goal().map(|g| format!(", {g}")).unwrap_or_default();
             println!(
                 "Planted a {} for '{}' ({}{goal}).",
                 habit.species, habit.name, habit.schedule
@@ -398,7 +436,131 @@ fn run_command(cmd: Command, today: NaiveDate) -> Result<()> {
             };
             print_journal(&garden, only, today, days);
         }
-        Command::List => {
+        Command::Edit {
+            name,
+            rename,
+            schedule,
+            target,
+            unit,
+            species,
+        } => {
+            let i = garden.find(&name).map_err(anyhow::Error::msg)?;
+            let old_name = garden.habits[i].name.clone();
+            let mut changes = Vec::new();
+            if let Some(new) = rename {
+                let new = new.trim().to_string();
+                if new.is_empty() {
+                    bail!("habit name can't be empty");
+                }
+                if !new.eq_ignore_ascii_case(&garden.habits[i].name) && garden.name_taken(&new) {
+                    bail!("there is already a habit called '{new}'");
+                }
+                changes.push(format!("renamed to '{new}'"));
+                garden.habits[i].name = new;
+            }
+            let h = &mut garden.habits[i];
+            if let Some(sched) = schedule {
+                changes.push(format!("schedule {sched}"));
+                h.schedule = sched;
+            }
+            if let Some(sp) = species {
+                changes.push(format!("now a {sp}"));
+                h.species = sp;
+            }
+            match (target, unit) {
+                (Some(t), unit) => {
+                    let (n, parsed) = model::parse_target(&t).map_err(anyhow::Error::msg)?;
+                    let clear = t.trim().eq_ignore_ascii_case("none");
+                    let unit = if clear {
+                        None
+                    } else {
+                        unit.or(parsed).or(h.unit.clone())
+                    };
+                    h.retarget(n, unit);
+                    changes.push(h.goal().unwrap_or_else(|| "a yes/no habit".into()));
+                }
+                (None, Some(u)) => {
+                    let u = (!u.trim().eq_ignore_ascii_case("none")).then_some(u);
+                    h.retarget(h.target, u);
+                    changes.push(match &h.unit {
+                        Some(u) => format!("counted in {u}"),
+                        None => "no unit".into(),
+                    });
+                }
+                (None, None) => {}
+            }
+            if changes.is_empty() {
+                bail!("nothing to change: try --rename, --schedule, --target, --unit or --species");
+            }
+            println!("Edited '{old_name}': {}.", changes.join(", "));
+            storage::save(&garden)?;
+        }
+        Command::Pause {
+            names,
+            until,
+            days,
+            from,
+        } => {
+            let from = from.unwrap_or(today);
+            let until = until.or(days.map(|n| from + Duration::days(n.max(1) as i64 - 1)));
+            if until.is_some_and(|u| u < from) {
+                bail!("the break would end before it starts");
+            }
+            let idx = resolve_or_all(&garden, &names)?;
+            let span = match until {
+                Some(u) => format!("through {}", u.format("%a %-d %b")),
+                None => "until you resume".into(),
+            };
+            for i in idx {
+                let h = &mut garden.habits[i];
+                h.pause(from, until);
+                println!(
+                    "Paused '{}' from {} {span}.",
+                    h.name,
+                    from.format("%a %-d %b")
+                );
+            }
+            storage::save(&garden)?;
+        }
+        Command::Resume { names } => {
+            let idx = resolve_or_all(&garden, &names)?;
+            for i in idx {
+                let h = &mut garden.habits[i];
+                if h.end_pauses(today) {
+                    println!("Resumed '{}' from today.", h.name);
+                } else if !names.is_empty() {
+                    println!("'{}' wasn't paused.", h.name);
+                }
+            }
+            storage::save(&garden)?;
+        }
+        Command::Archive { name } => {
+            let i = garden.find(&name).map_err(anyhow::Error::msg)?;
+            let h = garden.habits.remove(i);
+            println!(
+                "Archived '{}' with its history. Bring it back with: garden unarchive \"{}\"",
+                h.name, h.name
+            );
+            garden.archived.push(h);
+            storage::save(&garden)?;
+        }
+        Command::Unarchive { name } => {
+            let i = garden.find_archived(&name).map_err(anyhow::Error::msg)?;
+            let h = garden.archived.remove(i);
+            println!("'{}' is back in the garden.", h.name);
+            garden.habits.push(h);
+            storage::save(&garden)?;
+        }
+        Command::Move { name, position } => {
+            let i = garden.find(&name).map_err(anyhow::Error::msg)?;
+            let to = position.clamp(1, garden.habits.len()) - 1;
+            let h = garden.habits.remove(i);
+            println!("Moved '{}' to position {}.", h.name, to + 1);
+            garden.habits.insert(to, h);
+            storage::save(&garden)?;
+        }
+        Command::List { archived: true } => print_archived(&garden),
+        Command::List { archived: false } => {
             if sync_and_report(&mut garden, today, true, None) {
                 storage::save(&garden)?;
             }
@@ -412,8 +574,14 @@ fn run_command(cmd: Command, today: NaiveDate) -> Result<()> {
             println!("{}", prompt_status(&garden, today, format));
         }
         Command::Remove { name } => {
-            let i = garden.find(&name).map_err(anyhow::Error::msg)?;
-            let h = garden.habits.remove(i);
+            // Active habits first, then archived ones.
+            let h = match garden.find(&name) {
+                Ok(i) => garden.habits.remove(i),
+                Err(e) => match garden.find_archived(&name) {
+                    Ok(i) => garden.archived.remove(i),
+                    Err(_) => bail!(e),
+                },
+            };
             storage::save(&garden)?;
             println!("Removed '{}'.", h.name);
         }
@@ -545,6 +713,36 @@ fn print_journal(garden: &Garden, only: Option<usize>, today: NaiveDate, days: u
     }
 }
 
+/// Indices for the named habits, or every habit when no names are given.
+fn resolve_or_all(garden: &Garden, names: &[String]) -> Result<Vec<usize>> {
+    if names.is_empty() {
+        return Ok((0..garden.habits.len()).collect());
+    }
+    names
+        .iter()
+        .map(|n| garden.find(n))
+        .collect::<Result<_, _>>()
+        .map_err(anyhow::Error::msg)
+}
+
+fn print_archived(garden: &Garden) {
+    if garden.archived.is_empty() {
+        println!("Nothing archived.");
+        return;
+    }
+    for h in &garden.archived {
+        let last = h.done_days().last();
+        println!(
+            "{}  ·  {}  ·  {} days done{}",
+            h.name,
+            h.species,
+            h.done_days().count(),
+            last.map(|d| format!(", last {}", d.format("%-d %b %Y")))
+                .unwrap_or_default()
+        );
+    }
+}
+
 fn print_list(garden: &Garden, today: NaiveDate) {
     if garden.habits.is_empty() {
         println!("Your garden is empty. Plant something: garden add \"Read\" --schedule daily");
@@ -563,7 +761,12 @@ fn print_list(garden: &Garden, today: NaiveDate) {
     );
     for h in &garden.habits {
         let s = status(h, today);
-        let todays = if h.is_quantity() {
+        let todays = if let Some(p) = h.pause_on(today) {
+            match p.until {
+                Some(u) => format!("paused until {}", u.format("%a %-d %b")),
+                None => "paused".into(),
+            }
+        } else if h.is_quantity() {
             h.progress(today)
         } else if h.done_on(today) {
             "done".into()
