@@ -1,4 +1,5 @@
 mod art;
+mod creatures;
 mod growth;
 mod model;
 mod schedule;
@@ -168,6 +169,7 @@ fn mark(
         .map(|n| garden.find(n))
         .collect::<Result<_, _>>()
         .map_err(anyhow::Error::msg)?;
+    let butterfly_before = creatures::visitors(garden, today).butterfly;
     let when = if date == today {
         String::new()
     } else {
@@ -175,6 +177,7 @@ fn mark(
     };
     for i in idx {
         let h = &mut garden.habits[i];
+        let bugs_before = creatures::pests(&status(h, today));
         if date < h.created {
             h.created = date; // backfilling before creation extends the history
         }
@@ -196,6 +199,21 @@ fn mark(
             s.streak,
             s.streak_unit,
             s.health.label()
+        );
+        match (bugs_before, creatures::pests(&s)) {
+            (0, 0) => {}
+            (b, 0) => println!(
+                "  Chased away {}.",
+                if b == 1 { "a bug" } else { "the bugs" }
+            ),
+            (0, _) => println!("  A bug has moved in."),
+            _ => {}
+        }
+    }
+    if !butterfly_before && creatures::visitors(garden, today).butterfly {
+        println!(
+            "  {} Everything's done today. A butterfly visits your garden.",
+            creatures::BUTTERFLY[0]
         );
     }
     Ok(())

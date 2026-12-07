@@ -1,6 +1,6 @@
 //! The ratatui garden view.
 
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::Result;
 use chrono::{Duration, Local, NaiveDate, Timelike};
@@ -12,13 +12,18 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::art;
+use crate::creatures::{self, Visitors};
 use crate::growth::{self, Health, Weather};
 use crate::model::{Garden, Habit, Species};
 use crate::schedule::Schedule;
 use crate::storage;
 
 const CELL_W: u16 = 15;
-const CELL_H: u16 = 9;
+/// Plant cells: border, an air row for creatures, 4 rows of plant, soil,
+/// name, streak, border.
+const CELL_H: u16 = 10;
+/// Animation frame length.
+const FRAME: StdDuration = StdDuration::from_millis(200);
 
 enum Mode {
     Normal,
@@ -34,6 +39,14 @@ struct App {
     message: Option<String>,
     columns: usize,
     quit: bool,
+    started: Instant,
+}
+
+impl App {
+    /// Animation frame counter.
+    fn tick(&self) -> u64 {
+        (self.started.elapsed().as_millis() / FRAME.as_millis()) as u64
+    }
 }
 
 pub fn run(garden: Garden) -> Result<()> {
@@ -51,11 +64,12 @@ fn event_loop(terminal: &mut DefaultTerminal, garden: Garden) -> Result<()> {
         message: None,
         columns: 1,
         quit: false,
+        started: Instant::now(),
     };
     while !app.quit {
         terminal.draw(|f| draw(f, &mut app))?;
-        // Wake up periodically so the clock, sky and date stay current.
-        if event::poll(StdDuration::from_secs(30))?
+        // Wake up every frame to animate creatures and keep the clock current.
+        if event::poll(FRAME)?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
@@ -410,10 +424,21 @@ fn bloom_color(s: Species) -> Color {
 }
 
 fn draw_garden(f: &mut Frame, area: Rect, app: &mut App, today: NaiveDate) {
+    let visitors = creatures::visitors(&app.garden, today);
+    let mut title = String::from(" garden ");
+    if visitors.butterfly {
+        title.push_str(&format!(
+            "· {} everything's done today ",
+            creatures::BUTTERFLY[0]
+        ));
+    }
+    if visitors.bees {
+        title.push_str(&format!("· {} the bees are here ", creatures::BEE));
+    }
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" garden ");
+        .title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -434,6 +459,14 @@ fn draw_garden(f: &mut Frame, area: Rect, app: &mut App, today: NaiveDate) {
     app.columns = cols;
     let sel_row = app.selected / cols;
     let first_row = sel_row.saturating_sub(rows_visible - 1);
+    let tick = app.tick();
+    // The butterfly visits one plant at a time, moving on every few seconds.
+    let shown: Vec<usize> = (first_row * cols..app.garden.habits.len())
+        .take(rows_visible * cols)
+        .collect();
+    let butterfly_on = visitors
+        .butterfly
+        .then(|| shown[(tick / 25) as usize % shown.len()]);
 
     for (i, habit) in app.garden.habits.iter().enumerate() {
         let row = i / cols;
@@ -448,11 +481,31 @@ fn draw_garden(f: &mut Frame, area: Rect, app: &mut App, today: NaiveDate) {
             CELL_W.min(inner.right() - x),
             CELL_H.min(inner.bottom() - y),
         );
-        draw_plant(f, cell, habit, i == app.selected, today);
+        let scene = Scene {
+            tick,
+            visitors,
+            butterfly: butterfly_on == Some(i),
+        };
+        draw_plant(f, cell, habit, i == app.selected, today, scene);
     }
 }
 
-fn draw_plant(f: &mut Frame, area: Rect, habit: &Habit, selected: bool, today: NaiveDate) {
+/// What is going on around a plant this frame.
+#[derive(Clone, Copy)]
+struct Scene {
+    tick: u64,
+    visitors: Visitors,
+    butterfly: bool,
+}
+
+fn draw_plant(
+    f: &mut Frame,
+    area: Rect,
+    habit: &Habit,
+    selected: bool,
+    today: NaiveDate,
+    scene: Scene,
+) {
     let st = growth::status(habit, today);
     let border = if selected {
         Style::default()
@@ -479,19 +532,31 @@ fn draw_plant(f: &mut Frame, area: Rect, habit: &Habit, selected: bool, today: N
         }
         _ => stem,
     };
-    let pad = (inner.width as usize).saturating_sub(art::PLANT_W) / 2;
-    let mut lines: Vec<Line> = art::plant(habit.species, st.stage)
+    let width = inner.width as usize;
+    let seed = creatures::name_seed(&habit.name);
+    let mut lines = vec![air_row(&st, width, seed, scene)];
+
+    let pad = width.saturating_sub(art::PLANT_W) / 2;
+    let rows: Vec<String> = art::plant(habit.species, st.stage)
         .iter()
-        .map(|row| {
-            let row = art::apply_health(row, st.health);
-            let mut spans = vec![Span::raw(" ".repeat(pad))];
-            spans.extend(row.chars().map(|c| {
-                let s = if "@O*o".contains(c) { bloom } else { stem };
-                Span::styled(c.to_string(), s)
-            }));
-            Line::from(spans)
-        })
+        .map(|row| art::apply_health(row, st.health))
         .collect();
+    let bugs = creatures::pest_spots(&rows, creatures::pests(&st), seed);
+    let bug_style = Style::default()
+        .fg(Color::LightRed)
+        .add_modifier(Modifier::BOLD);
+    lines.extend(rows.iter().enumerate().map(|(r, row)| {
+        let mut spans = vec![Span::raw(" ".repeat(pad))];
+        spans.extend(row.chars().enumerate().map(|(c, ch)| {
+            if bugs.contains(&(r, c)) {
+                Span::styled(creatures::BUG.to_string(), bug_style)
+            } else {
+                let s = if "@O*o".contains(ch) { bloom } else { stem };
+                Span::styled(ch.to_string(), s)
+            }
+        }));
+        Line::from(spans)
+    }));
 
     let done = habit.done_on(today);
     let soil = if done {
@@ -532,6 +597,48 @@ fn draw_plant(f: &mut Frame, area: Rect, habit: &Habit, selected: bool, today: N
         .centered(),
     );
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The row above a plant: bees over healthy blooms, the butterfly, and a
+/// bird perched on the right once the streak is long enough.
+fn air_row(st: &growth::Status, width: usize, seed: u64, scene: Scene) -> Line<'static> {
+    let mut cells: Vec<(char, Style)> = vec![(' ', Style::default()); width];
+    let mut put = |x: usize, text: &str, style: Style| {
+        for (i, c) in text.chars().enumerate() {
+            if let Some(cell) = cells.get_mut(x + i) {
+                *cell = (c, style);
+            }
+        }
+    };
+    let bird = creatures::has_bird(st);
+    // Flying creatures keep clear of the bird's perch on the right.
+    let sky = if bird { width.saturating_sub(5) } else { width };
+    if scene.visitors.bees && creatures::attracts_bees(st) {
+        let style = Style::default().fg(Color::Yellow);
+        let len = creatures::BEE.chars().count();
+        // Bees move every other frame, so they hover rather than race.
+        put(
+            creatures::flight_x(scene.tick / 2, sky, len, seed % 97),
+            creatures::BEE,
+            style,
+        );
+    }
+    if scene.butterfly {
+        let style = Style::default().fg(Color::LightMagenta);
+        let frame = creatures::BUTTERFLY[(scene.tick % 2) as usize];
+        let x = creatures::flight_x(scene.tick / 2, sky, 3, seed % 89 + 3);
+        put(x, frame, style);
+    }
+    if bird {
+        let style = Style::default().fg(Color::LightBlue);
+        put(width.saturating_sub(4), creatures::BIRD, style);
+    }
+    Line::from(
+        cells
+            .into_iter()
+            .map(|(c, s)| Span::styled(c.to_string(), s))
+            .collect::<Vec<_>>(),
+    )
 }
 
 // ---------- details for the selected plant
@@ -592,15 +699,23 @@ fn draw_details(f: &mut Frame, area: Rect, app: &App, today: NaiveDate) {
         strip.push(Span::styled(c, s));
     }
     lines.push(Line::from(strip));
-    let hint = match st.health {
+    let mut hint = String::from(match st.health {
         Health::Thirsty => "It's getting thirsty.",
-        Health::Wilting => "It's wilting. A little water brings it back.",
-        Health::Withered => "Withered, but the roots are alive: water it to revive it.",
+        Health::Wilting => "It's wilting, and a bug has moved in. Water it to chase the bug away.",
+        Health::Withered => {
+            "Withered and full of bugs, but the roots are alive: water it to revive it."
+        }
         Health::Thriving => "Thriving!",
         Health::Healthy => "",
-    };
+    });
+    if creatures::has_bird(&st) {
+        hint.push_str(" A bird has nested here.");
+    }
+    if creatures::attracts_bees(&st) {
+        hint.push_str(" Its blooms attract bees.");
+    }
     lines.push(Line::styled(
-        hint,
+        hint.trim().to_string(),
         Style::default()
             .fg(Color::Gray)
             .add_modifier(Modifier::ITALIC),

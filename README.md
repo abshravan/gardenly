@@ -87,6 +87,22 @@ days left to reach the target.
   back. A missed week wilts an N-per-week plant. Keep a 7-day (or 4-week) streak
   and the plant is *thriving*.
 
+### Visitors
+
+The garden has creatures in it. Rewards:
+
+* **Butterfly** `ʚiɞ`: everything due today is done. It flutters from plant
+  to plant.
+* **Bees** `ɛ8`: at least 3 plants are blooming and healthy. They hover over
+  those blooms.
+* **Bird** `('>`: a plant keeps a 30-day streak (5 weeks for N-per-week
+  habits). The bird nests there.
+
+And a gentle warning:
+
+* **Bugs** `ж`: a wilting plant gets a bug, and a withered one gets two. Water
+  it and the bugs leave. `garden water` tells you when it chases them away.
+
 ### The sky
 
 * **Weather** shows how consistent your whole garden was over the past 7 days:
@@ -142,13 +158,12 @@ cargo test
 ```
 
 Growth, health, schedules and weather are pure functions of dates, so they are
-unit tested in `src/growth.rs` and `src/schedule.rs`.
+unit tested in `src/growth.rs`, `src/schedule.rs` and `src/creatures.rs`.
 
 ## Roadmap
 
 Done: flexible schedules, CLI logging, shell prompt widget, weather, day/night
-cycle, tests for growth logic.
+cycle, creatures as rewards, pests for neglect, tests for growth logic.
 
-Next ideas: creatures as rewards, pests for neglect, quantity habits, journal
-notes, a weekly review screen, auto-tracked habits (for example, git commits), and
-L-system procedural plants.
+Next ideas: quantity habits, journal notes, a weekly review screen,
+auto-tracked habits (for example, git commits), and L-system procedural plants.
