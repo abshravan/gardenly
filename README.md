@@ -42,6 +42,7 @@ Run `garden` with no arguments to open the garden.
 | `-`            | Undo: unmark, or −1 for a quantity habit |
 | `n`            | Write a journal note for today      |
 | `v`            | View the plant's journal            |
+| `r`            | Weekly review (`←→` changes week)   |
 | `a`            | Plant a new habit                   |
 | `s`            | Cycle the plant's species           |
 | `d`            | Remove the plant (asks to confirm)  |
@@ -106,6 +107,47 @@ Mon 7 Dec 2026
 Marks made live also record the time the habit was finished, shown in the journal
 and the details panel. A future time-of-day view will build on this. In the TUI,
 `n` writes a note for the selected plant and `v` opens its journal.
+
+### Weekly review
+
+`garden review` (or `r` in the TUI) recaps a week. On Sundays it shows the week
+ending today; on other days it shows last week. Use `--ago 0` for this week so far
+or `--ago 2` for two weeks back.
+
+```
+Week of Mon 30 Nov – Sun 6 Dec  ·  62% kept
+
+  habit    M T W T F S S   kept   growth             best day
+  Reading  ● ● ● ● ● · ●   6/7    blooming           Tue   1 note
+  Code     ● ● · ● ● · ·   4/5    blooming           Tue
+  Gym      ● · ● · ● · ·   3/3    mature             Mon   1 note
+  Water    ● ◐ ◐ ● ● ● ●   5/7    blooming           Wed   53 glasses
+  Floss    · · · · · · ·   0/7    ↓ withered         Tue
+
+Kept every day: Gym
+Wilting: Floss  (a little water brings them back)
+Your best day lately: Wednesday
+
+When you water
+           0     3     6     9     12    15    18    21
+  Reading  · · · · · · · · · · · · · · · · · · · · · ▓▓██·   usually around 10pm
+  Code     · · · · · · · · · · · · · ████▓▓██· · · · · · ·   usually around 2pm
+  Gym      · · · · · · ▓▓██· · · · · · · · · · · · · · · ·   usually around 7am
+```
+
+* **The dot strip:** `●` done, `◐` partly done (quantity habits), red `·` missed,
+  dim `·` a rest day.
+* **Growth:** whether the plant grew a stage that week, or ended it wilting.
+* **Best day:** the weekday each habit was most reliably done over the last 12
+  weeks. Below the table is the same for the whole garden.
+* **When you water:** an hour-of-day heatmap built from the times recorded when
+  you mark habits live. Each row is shaded relative to that habit's busiest
+  hour. After 3 timed completions it guesses when you *usually* do the habit,
+  treating neighbouring hours as the same time, so 21:50 and 22:10 agree.
+
+Mid-week the header counts what's done so far instead of a percentage, because
+weekly targets are still open. On Sundays, the TUI's footer reminds you the
+review is ready.
 
 ### Schedules
 
@@ -209,7 +251,8 @@ cargo test
 
 Growth, health, schedules and weather are pure functions of dates, so they are
 unit tested in `src/growth.rs`, `src/schedule.rs`, `src/creatures.rs`,
-`src/model.rs` (including loading the original file format) and `src/journal.rs`.
+`src/model.rs` (including loading the original file format), `src/journal.rs` and
+`src/insights.rs`.
 
 ## Roadmap
 
@@ -217,5 +260,7 @@ Done: flexible schedules, CLI logging, shell prompt widget, weather, day/night
 cycle, creatures as rewards, pests for neglect, quantity habits, journal notes
 with timestamps, tests for growth logic.
 
-Next ideas: a weekly review screen, time-of-day patterns, auto-tracked habits
-(for example, git commits), and L-system procedural plants.
+Also done: weekly review, time-of-day heatmap.
+
+Next ideas: auto-tracked habits (for example, git commits), a correlation finder,
+L-system procedural plants, and SSH visit mode.

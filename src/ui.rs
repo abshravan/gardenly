@@ -3,7 +3,7 @@
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::Result;
-use chrono::{Duration, Local, NaiveDate, Timelike};
+use chrono::{Datelike, Duration, Local, NaiveDate, Timelike};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -14,6 +14,7 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::art;
 use crate::creatures::{self, Visitors};
 use crate::growth::{self, Health, Weather};
+use crate::insights::{self, Tone};
 use crate::journal;
 use crate::model::{self, Garden, Habit, Species};
 use crate::schedule::Schedule;
@@ -40,6 +41,11 @@ enum Mode {
     },
     Note(String),
     Journal {
+        scroll: u16,
+    },
+    Review {
+        /// Weeks back: 0 is this week.
+        ago: u32,
         scroll: u16,
     },
     ConfirmDelete,
@@ -172,6 +178,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 }
                 KeyCode::Char('n') if n > 0 => app.mode = Mode::Note(String::new()),
                 KeyCode::Char('v') if n > 0 => app.mode = Mode::Journal { scroll: 0 },
+                KeyCode::Char('r') => {
+                    let this = crate::schedule::week_start(today);
+                    let ago = (this - insights::review_monday(today, None)).num_weeks() as u32;
+                    app.mode = Mode::Review { ago, scroll: 0 };
+                }
                 KeyCode::Char('a') => app.mode = Mode::AddName(String::new()),
                 KeyCode::Char('s') if n > 0 => {
                     let h = &mut app.garden.habits[app.selected];
@@ -196,6 +207,19 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
             }
             app.mode = Mode::Normal;
         }
+        Mode::Review { ago, scroll } => match key.code {
+            KeyCode::Left | KeyCode::Char('h') => {
+                *ago += 1;
+                *scroll = 0;
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                *ago = ago.saturating_sub(1);
+                *scroll = 0;
+            }
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+            _ => app.mode = Mode::Normal,
+        },
         Mode::Journal { scroll } => match key.code {
             KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
@@ -302,6 +326,52 @@ fn draw(f: &mut Frame, app: &mut App) {
         let area = garden.union(details).inner(Margin::new(4, 1));
         draw_journal(f, area, app, today, scroll);
     }
+    if let Mode::Review { ago, scroll } = app.mode {
+        let area = sky.union(details);
+        draw_review(f, area, app, today, ago, scroll);
+    }
+}
+
+fn tone_style(t: Tone) -> Style {
+    let s = Style::default();
+    match t {
+        Tone::Plain => s,
+        Tone::Heading => s.add_modifier(Modifier::BOLD),
+        Tone::Dim => s.fg(Color::DarkGray),
+        Tone::Good => s.fg(Color::LightGreen),
+        Tone::Warn => s.fg(Color::Rgb(190, 200, 80)),
+        Tone::Bad => s.fg(Color::LightRed),
+        Tone::Heat(1) => s.fg(Color::Rgb(56, 96, 56)),
+        Tone::Heat(2) => s.fg(Color::Rgb(72, 140, 72)),
+        Tone::Heat(3) => s.fg(Color::Rgb(100, 190, 100)),
+        Tone::Heat(_) => s.fg(Color::Rgb(150, 250, 150)),
+    }
+}
+
+fn draw_review(f: &mut Frame, area: Rect, app: &App, today: NaiveDate, ago: u32, scroll: u16) {
+    let lines: Vec<Line> = insights::render(&app.garden, today, Some(ago))
+        .into_iter()
+        .map(|l| {
+            Line::from(
+                l.into_iter()
+                    .map(|(text, tone)| Span::styled(text, tone_style(tone)))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let max_scroll = (lines.len() as u16).saturating_sub(area.height.saturating_sub(2));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" weekly review ")
+        .title_bottom(" ←→ change week · ↑↓ scroll · any other key closes ");
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .scroll((scroll.min(max_scroll), 0)),
+        area,
+    );
 }
 
 fn draw_journal(f: &mut Frame, area: Rect, app: &App, today: NaiveDate, scroll: u16) {
@@ -943,7 +1013,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             Span::styled(" note ", accent),
             Span::raw(format!(" {input}█   (enter: save, esc: cancel)")),
         ]),
-        Mode::Journal { .. } => Line::raw(""),
+        Mode::Journal { .. } | Mode::Review { .. } => Line::raw(""),
         Mode::ConfirmDelete => Line::from(vec![
             Span::styled(" delete ", Style::default().fg(Color::Black).bg(Color::Red)),
             Span::raw(format!(
@@ -955,10 +1025,19 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                     .unwrap_or("")
             )),
         ]),
-        Mode::Normal => Line::from(vec![Span::raw(
-            " space water · - undo · n note · v journal · a add · s species · d delete · q quit",
-        )])
-        .style(Style::default().fg(Color::Gray)),
+        Mode::Normal => {
+            let mut spans = Vec::new();
+            if today().weekday() == chrono::Weekday::Sun {
+                spans.push(Span::styled(
+                    " It's Sunday: press r for your weekly review ·",
+                    Style::default().fg(Color::LightGreen),
+                ));
+            }
+            spans.push(Span::raw(
+                " space water · - undo · n note · v journal · r review · a add · s species · d delete · q quit",
+            ));
+            Line::from(spans).style(Style::default().fg(Color::Gray))
+        }
     };
     let line = match (&app.message, &app.mode) {
         (Some(m), Mode::Normal) => {

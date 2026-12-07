@@ -1,6 +1,7 @@
 mod art;
 mod creatures;
 mod growth;
+mod insights;
 mod journal;
 mod model;
 mod schedule;
@@ -75,6 +76,13 @@ enum Command {
         text: Vec<String>,
         #[command(flatten)]
         when: When,
+    },
+    /// Weekly review: what grew, what wilted, best days, and when you
+    /// usually do each habit. Shows last week, or this week on Sundays.
+    Review {
+        /// Weeks back: 0 is this week, 1 last week
+        #[arg(short, long)]
+        ago: Option<u32>,
     },
     /// Show journal notes, newest first
     Journal {
@@ -211,6 +219,12 @@ fn run_command(cmd: Command, today: NaiveDate) -> Result<()> {
             h.add_note(date, &text);
             println!("Noted for '{}' on {}: {}", h.name, date, text.trim());
             storage::save(&garden)?;
+        }
+        Command::Review { ago } => {
+            println!(
+                "{}",
+                insights::to_text(&insights::render(&garden, today, ago))
+            );
         }
         Command::Journal { name, days } => {
             let only = match name {

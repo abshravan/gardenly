@@ -54,9 +54,21 @@ pub fn growth_points(habit: &Habit) -> usize {
     habit.done_days().count() + habit.partial_days() / 2
 }
 
-/// Lifetime growth determines size: a plant never shrinks, it wilts.
-pub fn stage(habit: &Habit) -> Stage {
-    match growth_points(habit) {
+/// Growth points from entries up to and including `date`.
+fn growth_points_until(habit: &Habit, date: NaiveDate) -> usize {
+    let (mut done, mut partial) = (0, 0);
+    for e in habit.log.range(..=date).map(|(_, e)| e) {
+        if e.amount >= habit.target {
+            done += 1;
+        } else if e.amount > 0 {
+            partial += 1;
+        }
+    }
+    done + partial / 2
+}
+
+fn stage_for(points: usize) -> Stage {
+    match points {
         0 => Stage::Seed,
         1..=2 => Stage::Sprout,
         3..=9 => Stage::Young,
@@ -65,9 +77,19 @@ pub fn stage(habit: &Habit) -> Stage {
     }
 }
 
+/// The plant's size as it was at the end of `date`.
+pub fn stage_on(habit: &Habit, date: NaiveDate) -> Stage {
+    stage_for(growth_points_until(habit, date))
+}
+
+/// Lifetime growth determines size: a plant never shrinks, it wilts.
+pub fn stage(habit: &Habit) -> Stage {
+    stage_for(growth_points(habit))
+}
+
 /// Number of completions needed in the week starting `monday`. The week the
 /// habit was created in only asks for as many days as were left in it.
-fn weekly_target(habit: &Habit, times: u8, monday: NaiveDate) -> usize {
+pub fn weekly_target(habit: &Habit, times: u8, monday: NaiveDate) -> usize {
     let sunday = monday + Duration::days(6);
     let first = habit.created.max(monday);
     let available = (sunday - first).num_days() + 1;
