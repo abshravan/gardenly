@@ -4,15 +4,45 @@ A habit tracker for the terminal where every habit is a plant. Keep a habit and
 its plant grows; skip it and the plant wilts. Built with
 [ratatui](https://ratatui.rs).
 
+[![CI](https://github.com/abshravan/gardenly/actions/workflows/ci.yml/badge.svg)](https://github.com/abshravan/gardenly/actions/workflows/ci.yml)
+
 ![Terminal Garden: procedural plants in braille under a partly cloudy sky](docs/garden.png)
 
 ## Install
 
+Download a binary for Linux, macOS or Windows from the
+[releases page](https://github.com/abshravan/gardenly/releases), unpack it, and
+put `garden` somewhere on your `PATH`. The Linux builds are static, so they run
+on any distribution.
+
+Or build it with Rust 1.88 or newer:
+
 ```bash
-cargo install --path .
+cargo install --git https://github.com/abshravan/gardenly
 ```
 
-This installs a binary called `garden`.
+From a checkout, `cargo install --path .` does the same. Either way you get a
+binary called `garden`.
+
+### Tab completion
+
+`garden completions <shell>` prints a completion script. It completes
+subcommands and flags, and also the names of your habits, read from your garden
+as you type: `garden water re<Tab>` becomes `garden water Reading`. Load it from
+your shell's startup file:
+
+```bash
+# bash: ~/.bashrc
+source <(garden completions bash)
+# zsh: ~/.zshrc, after compinit
+source <(garden completions zsh)
+# fish: ~/.config/fish/config.fish
+garden completions fish | source
+```
+
+Elvish and PowerShell work the same way (`garden completions elvish`,
+`garden completions powershell`). Generating the script at startup keeps it in
+step with the installed `garden`.
 
 ## Use
 
@@ -327,13 +357,28 @@ unit tested in `src/growth.rs`, `src/schedule.rs`, `src/creatures.rs`,
 `src/insights.rs`, `src/auto.rs` and `src/lsystem.rs`. The git tests create throwaway
 repositories, so `git` must be installed.
 
+CI runs `cargo fmt --check`, clippy with warnings as errors, and the tests on
+Linux, macOS and Windows, plus the tests on the minimum supported Rust (1.88).
+
+To release, bump `version` in `Cargo.toml`, commit, and push a matching tag:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The release workflow builds `garden` for Linux (x86-64 and ARM, static), macOS
+(Intel and Apple silicon) and Windows, and publishes them with SHA-256
+checksums on a GitHub release with generated notes.
+
 ## Roadmap
 
 Done: flexible schedules, CLI logging, shell prompt widget, weather, day/night
 cycle, creatures as rewards, pests for neglect, quantity habits, journal notes
 with timestamps, weekly review, time-of-day heatmap, git auto-tracking,
 L-system procedural plants, editing, pausing, archiving and reordering habits,
-tending past days, undo/redo, a help screen, tests for growth logic.
+tending past days, undo/redo, a help screen, shell completions (including
+habit names), CI on three platforms, release binaries, tests for growth logic.
 
 Next ideas: SSH visit mode, more auto-tracking sources (a notes folder,
 fitness exports), and a correlation finder.

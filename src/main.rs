@@ -1,5 +1,6 @@
 mod art;
 mod auto;
+mod complete;
 mod creatures;
 mod growth;
 mod insights;
@@ -12,7 +13,8 @@ mod ui;
 
 use anyhow::{Result, bail};
 use chrono::{Duration, Local, NaiveDate};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::{ArgValueCompleter, CompleteEnv};
 
 use growth::{Health, due_today, status};
 use model::{Garden, Habit, Species};
@@ -50,6 +52,7 @@ enum Command {
     },
     /// Make a habit water itself from git commits (or stop, with --off)
     Auto {
+        #[arg(add = ArgValueCompleter::new(complete::habits))]
         name: String,
         #[command(flatten)]
         git: GitArgs,
@@ -66,7 +69,7 @@ enum Command {
     /// Mark habits done, or add to a quantity habit (a name prefix is enough:
     /// `garden water read`)
     Water {
-        #[arg(required = true)]
+        #[arg(required = true, add = ArgValueCompleter::new(complete::habits))]
         names: Vec<String>,
         /// For quantity habits: how much to add (default 1)
         #[arg(short = 'n', long)]
@@ -79,7 +82,7 @@ enum Command {
     },
     /// Undo a mark, or take some amount off a quantity habit
     Unwater {
-        #[arg(required = true)]
+        #[arg(required = true, add = ArgValueCompleter::new(complete::habits))]
         names: Vec<String>,
         /// For quantity habits: how much to take off (default 1)
         #[arg(short = 'n', long)]
@@ -89,6 +92,7 @@ enum Command {
     },
     /// Add a journal note to a habit without changing whether it's done
     Note {
+        #[arg(add = ArgValueCompleter::new(complete::habits))]
         name: String,
         /// The note text
         #[arg(required = true, trailing_var_arg = true)]
@@ -106,6 +110,7 @@ enum Command {
     /// Show journal notes, newest first
     Journal {
         /// Only this habit
+        #[arg(add = ArgValueCompleter::new(complete::habits))]
         name: Option<String>,
         /// How many days back to look
         #[arg(short, long, default_value_t = 30)]
@@ -114,6 +119,7 @@ enum Command {
     /// Change a habit: name, schedule, target, unit or species. History is
     /// kept; a new target keeps each past day done or not done.
     Edit {
+        #[arg(add = ArgValueCompleter::new(complete::habits))]
         name: String,
         /// New name
         #[arg(long)]
@@ -134,6 +140,7 @@ enum Command {
     /// Take a break: paused days count as rest days, so nothing wilts and
     /// streaks survive. With no names, pauses the whole garden (vacation).
     Pause {
+        #[arg(add = ArgValueCompleter::new(complete::habits))]
         names: Vec<String>,
         /// Last day of the break (YYYY-MM-DD); default: until you resume
         #[arg(long, conflicts_with = "days")]
@@ -146,13 +153,26 @@ enum Command {
         from: Option<NaiveDate>,
     },
     /// End a break from today. With no names, resumes the whole garden.
-    Resume { names: Vec<String> },
+    Resume {
+        #[arg(add = ArgValueCompleter::new(complete::habits))]
+        names: Vec<String>,
+    },
     /// Put a habit away: it leaves the garden but keeps its history
-    Archive { name: String },
+    Archive {
+        #[arg(add = ArgValueCompleter::new(complete::habits))]
+        name: String,
+    },
     /// Bring an archived habit back
-    Unarchive { name: String },
+    Unarchive {
+        #[arg(add = ArgValueCompleter::new(complete::archived))]
+        name: String,
+    },
     /// Move a habit to another position in the garden (1 is first)
-    Move { name: String, position: usize },
+    Move {
+        #[arg(add = ArgValueCompleter::new(complete::habits))]
+        name: String,
+        position: usize,
+    },
     /// List habits with streaks and health
     List {
         /// List archived habits instead
@@ -168,9 +188,18 @@ enum Command {
         sync: bool,
     },
     /// Remove a habit
-    Remove { name: String },
+    Remove {
+        #[arg(add = ArgValueCompleter::new(complete::any_habit))]
+        name: String,
+    },
     /// Print where the garden is stored
     Path,
+    /// Print a shell's completion script: bash, zsh, fish, elvish or
+    /// powershell. See the README for where to put it.
+    Completions {
+        #[arg(value_parser = ["bash", "zsh", "fish", "elvish", "powershell"])]
+        shell: String,
+    },
 }
 
 /// Options for auto-tracking a habit from git commits.
@@ -305,10 +334,15 @@ enum Format {
 }
 
 fn main() {
+    // Answer the completion script if it is the one calling.
+    CompleteEnv::with_factory(Cli::command)
+        .var(complete::VAR)
+        .complete();
     let cli = Cli::parse();
     let today = Local::now().date_naive();
     let result = match cli.command {
         None => storage::load().and_then(ui::run),
+        Some(Command::Completions { shell }) => complete::print_script(&shell),
         Some(cmd) => run_command(cmd, today),
     };
     if let Err(e) = result {
@@ -586,6 +620,8 @@ fn run_command(cmd: Command, today: NaiveDate) -> Result<()> {
             println!("Removed '{}'.", h.name);
         }
         Command::Path => println!("{}", storage::garden_path()?.display()),
+        // Handled in main, without loading the garden.
+        Command::Completions { .. } => {}
     }
     Ok(())
 }

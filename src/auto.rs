@@ -214,7 +214,16 @@ pub fn expand(path: &str) -> PathBuf {
             .unwrap_or_else(|| PathBuf::from(path)),
         None => PathBuf::from(path),
     };
-    std::fs::canonicalize(&p).unwrap_or(p)
+    let full = std::fs::canonicalize(&p).unwrap_or(p);
+    // Windows canonical paths are verbatim (`\\?\C:\...`), which git and
+    // people don't expect: drop the prefix for ordinary drive paths.
+    #[cfg(windows)]
+    if let Some(rest) = full.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+        && !rest.starts_with("UNC\\")
+    {
+        return PathBuf::from(rest);
+    }
+    full
 }
 
 /// "git commits in gardenly and 2 more", for listings.
