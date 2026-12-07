@@ -38,7 +38,10 @@ Run `garden` with no arguments to open the garden.
 | Key            | Action                              |
 | -------------- | ----------------------------------- |
 | `←↑↓→` / `hjkl`| Move between plants                 |
-| `space`/`enter`| Water (mark done today) / undo      |
+| `space`/`enter`| Water: mark done, or +1 for a quantity habit |
+| `-`            | Undo: unmark, or −1 for a quantity habit |
+| `n`            | Write a journal note for today      |
+| `v`            | View the plant's journal            |
 | `a`            | Plant a new habit                   |
 | `s`            | Cycle the plant's species           |
 | `d`            | Remove the plant (asks to confirm)  |
@@ -57,11 +60,52 @@ garden add "Journal" -s mon,wed,fri
 garden water read                          # mark done today
 garden water read code                     # several at once
 garden water read --yesterday              # or --date 2026-12-01
+garden water read -m "ran 5k, felt great"  # with a journal note
 garden unwater read
 garden list                                # streaks and health
 garden remove journal
 garden path                                # where the data file lives
 ```
+
+### Quantity habits
+
+Give a habit a daily target to measure it in amounts instead of yes/no:
+
+```bash
+garden add "Water" --target "8 glasses"    # or: -t 8 -u glasses
+garden water water                         # +1 glass
+garden water water -n 3                    # +3 glasses
+garden unwater water                       # -1 glass
+```
+
+The tile's soil darkens as you go, and the details panel shows a watering-can
+gauge (`today 5/8 glasses ━━━━━━───`). A day counts toward streaks once it hits
+the target. Partial days still help the plant grow at half rate, so hitting the
+full target grows it more.
+
+### Journal
+
+Attach a one-line note to any day's entry. Notes are kept even if you later
+unmark the day.
+
+```bash
+garden water run -m "ran 5k, felt great"
+garden note read "starting a new book"     # a note without marking anything
+garden note walk --yesterday rainy but went anyway
+garden journal                             # all notes from the last 30 days
+garden journal read --days 365
+```
+
+```
+Mon 7 Dec 2026
+  ✓ Reading 22:04  finished Dune
+                   starting Children of Dune next
+  · Water   7/8 glasses  hot day, thirsty
+```
+
+Marks made live also record the time the habit was finished, shown in the journal
+and the details panel. A future time-of-day view will build on this. In the TUI,
+`n` writes a note for the selected plant and `v` opens its journal.
 
 ### Schedules
 
@@ -151,6 +195,12 @@ Habits are stored as JSON in your platform data directory (on Linux,
 `~/.local/share/gardenly/garden.json`). Set `GARDEN_FILE` to use a different
 file, for example one kept in a synced folder. Writes are atomic.
 
+The file carries a format `version`. Version 2 stores a `log` per habit: for each
+day, the amount, any notes, and the time it was done. Files from earlier
+versions, which stored a plain list of dates, are converted automatically when
+loaded and rewritten in the new format the next time you change something. If a
+file comes from a newer version of garden, it is refused rather than overwritten.
+
 ## Development
 
 ```bash
@@ -158,12 +208,14 @@ cargo test
 ```
 
 Growth, health, schedules and weather are pure functions of dates, so they are
-unit tested in `src/growth.rs`, `src/schedule.rs` and `src/creatures.rs`.
+unit tested in `src/growth.rs`, `src/schedule.rs`, `src/creatures.rs`,
+`src/model.rs` (including loading the original file format) and `src/journal.rs`.
 
 ## Roadmap
 
 Done: flexible schedules, CLI logging, shell prompt widget, weather, day/night
-cycle, creatures as rewards, pests for neglect, tests for growth logic.
+cycle, creatures as rewards, pests for neglect, quantity habits, journal notes
+with timestamps, tests for growth logic.
 
-Next ideas: quantity habits, journal notes, a weekly review screen,
-auto-tracked habits (for example, git commits), and L-system procedural plants.
+Next ideas: a weekly review screen, time-of-day patterns, auto-tracked habits
+(for example, git commits), and L-system procedural plants.

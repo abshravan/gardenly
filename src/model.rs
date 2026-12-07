@@ -1,11 +1,11 @@
 //! Data model: a garden of habits, each with a species, a schedule and the
 //! dates it was completed.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveTime};
 use serde::{Deserialize, Serialize};
 
 use crate::schedule::Schedule;
@@ -64,14 +64,88 @@ impl FromStr for Species {
     }
 }
 
+/// One day's record for a habit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// How much was done: 1 for a plain habit, glasses, pages, etc. for a
+    /// quantity habit. The day counts as done once it reaches the target.
+    #[serde(default)]
+    pub amount: u32,
+    /// Journal notes, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Local time the target was reached, when logged live (not backfilled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<NaiveTime>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "HabitRepr")]
 pub struct Habit {
     pub name: String,
     pub species: Species,
     pub schedule: Schedule,
     pub created: NaiveDate,
+    /// Amount per day that counts as done; 1 for a plain yes/no habit.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub target: u32,
+    /// What the amount counts, e.g. "glasses".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     #[serde(default)]
-    pub completions: BTreeSet<NaiveDate>,
+    pub log: BTreeMap<NaiveDate, Entry>,
+}
+
+/// On-disk form, which also accepts the original format: a plain list of
+/// completed dates in `completions`.
+#[derive(Deserialize)]
+struct HabitRepr {
+    name: String,
+    species: Species,
+    schedule: Schedule,
+    created: NaiveDate,
+    #[serde(default = "one")]
+    target: u32,
+    #[serde(default)]
+    unit: Option<String>,
+    #[serde(default)]
+    log: BTreeMap<NaiveDate, Entry>,
+    #[serde(default)]
+    completions: Vec<NaiveDate>,
+}
+
+impl From<HabitRepr> for Habit {
+    fn from(r: HabitRepr) -> Self {
+        let target = r.target.max(1);
+        let mut log = r.log;
+        for date in r.completions {
+            log.entry(date).or_default().amount = target;
+        }
+        Habit {
+            name: r.name,
+            species: r.species,
+            schedule: r.schedule,
+            created: r.created,
+            target,
+            unit: r.unit,
+            log,
+        }
+    }
+}
+
+/// What a change to a day's amount did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Change {
+    pub before: u32,
+    pub after: u32,
 }
 
 impl Habit {
@@ -81,23 +155,128 @@ impl Habit {
             species,
             schedule,
             created,
-            completions: BTreeSet::new(),
+            target: 1,
+            unit: None,
+            log: BTreeMap::new(),
         }
+    }
+
+    pub fn with_target(mut self, target: u32, unit: Option<String>) -> Self {
+        self.target = target.max(1);
+        self.unit = unit.filter(|u| !u.trim().is_empty());
+        self
+    }
+
+    /// A habit measured in amounts rather than yes/no.
+    pub fn is_quantity(&self) -> bool {
+        self.target > 1 || self.unit.is_some()
+    }
+
+    pub fn amount_on(&self, date: NaiveDate) -> u32 {
+        self.log.get(&date).map_or(0, |e| e.amount)
     }
 
     pub fn done_on(&self, date: NaiveDate) -> bool {
-        self.completions.contains(&date)
+        self.amount_on(date) >= self.target
     }
 
-    /// Flip completion for `date`; returns the new state.
-    pub fn toggle(&mut self, date: NaiveDate) -> bool {
-        if !self.completions.remove(&date) {
-            self.completions.insert(date);
-            true
-        } else {
-            false
+    /// Days on which the target was met.
+    pub fn done_days(&self) -> impl Iterator<Item = NaiveDate> + '_ {
+        self.log
+            .iter()
+            .filter(|(_, e)| e.amount >= self.target)
+            .map(|(d, _)| *d)
+    }
+
+    /// Days with some progress that fell short of the target.
+    pub fn partial_days(&self) -> usize {
+        self.log
+            .values()
+            .filter(|e| e.amount > 0 && e.amount < self.target)
+            .count()
+    }
+
+    /// Set the day's amount. Records `at` when this reaches the target and
+    /// forgets it if the day drops below. Empty entries are removed.
+    pub fn set_amount(&mut self, date: NaiveDate, amount: u32, at: Option<NaiveTime>) -> Change {
+        let target = self.target;
+        let entry = self.log.entry(date).or_default();
+        let before = entry.amount;
+        entry.amount = amount;
+        if amount >= target && before < target {
+            entry.done_at = at;
+        } else if amount < target {
+            entry.done_at = None;
+        }
+        if entry.amount == 0 && entry.notes.is_empty() {
+            self.log.remove(&date);
+        }
+        Change {
+            before,
+            after: amount,
         }
     }
+
+    /// Add (or with a negative `delta`, remove) some amount.
+    pub fn add_amount(&mut self, date: NaiveDate, delta: i64, at: Option<NaiveTime>) -> Change {
+        let now = self.amount_on(date) as i64;
+        let after = (now + delta).clamp(0, u32::MAX as i64) as u32;
+        self.set_amount(date, after, at)
+    }
+
+    /// Flip a day between done and not done; returns the new state.
+    pub fn toggle(&mut self, date: NaiveDate, at: Option<NaiveTime>) -> bool {
+        let done = !self.done_on(date);
+        self.set_amount(date, if done { self.target } else { 0 }, at);
+        done
+    }
+
+    pub fn add_note(&mut self, date: NaiveDate, note: &str) {
+        let note = note.trim();
+        if !note.is_empty() {
+            self.log
+                .entry(date)
+                .or_default()
+                .notes
+                .push(note.to_string());
+        }
+    }
+
+    /// "3/8 glasses", "3/8" or "done"/"not done" for a plain habit.
+    pub fn progress(&self, date: NaiveDate) -> String {
+        let amount = self.amount_on(date);
+        match (&self.unit, self.is_quantity()) {
+            (Some(u), _) => format!("{amount}/{} {u}", self.target),
+            (None, true) => format!("{amount}/{}", self.target),
+            (None, false) if amount >= 1 => "done".into(),
+            (None, false) => "not done".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Habit {
+    /// Mark a day done (test helper).
+    pub fn complete(&mut self, date: NaiveDate) {
+        self.set_amount(date, self.target, None);
+    }
+}
+
+/// Parse a target like "8", "8 glasses" or "20 pages" into an amount and unit.
+pub fn parse_target(s: &str) -> Result<(u32, Option<String>), String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok((1, None));
+    }
+    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let n: u32 = s[..digits]
+        .parse()
+        .map_err(|_| format!("a target starts with a number, like '8 glasses' (got '{s}')"))?;
+    if n == 0 {
+        return Err("the target must be at least 1".into());
+    }
+    let unit = s[digits..].trim();
+    Ok((n, (!unit.is_empty()).then(|| unit.to_string())))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -161,13 +340,102 @@ mod tests {
         assert!(g.find("swim").is_err());
     }
 
+    fn day(m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, m, d).unwrap()
+    }
+
+    fn time(h: u32, m: u32) -> Option<NaiveTime> {
+        NaiveTime::from_hms_opt(h, m, 0)
+    }
+
     #[test]
-    fn toggle_flips() {
+    fn toggle_flips_and_records_time() {
         let mut h = garden().habits.remove(0);
-        let d = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
-        assert!(h.toggle(d));
+        let d = day(2, 1);
+        assert!(h.toggle(d, time(7, 30)));
         assert!(h.done_on(d));
-        assert!(!h.toggle(d));
+        assert_eq!(h.log[&d].done_at, time(7, 30));
+        assert!(!h.toggle(d, None));
         assert!(!h.done_on(d));
+        assert!(h.log.is_empty());
+    }
+
+    #[test]
+    fn quantity_counts_toward_target() {
+        let d = day(3, 1);
+        let mut h = Habit::new("Water", Species::Fern, Schedule::Daily, d)
+            .with_target(8, Some("glasses".into()));
+        assert!(h.is_quantity());
+        assert_eq!(
+            h.add_amount(d, 3, time(9, 0)),
+            Change {
+                before: 0,
+                after: 3
+            }
+        );
+        assert!(!h.done_on(d));
+        assert_eq!(h.log[&d].done_at, None);
+        assert_eq!(h.progress(d), "3/8 glasses");
+        assert_eq!(h.partial_days(), 1);
+        h.add_amount(d, 5, time(21, 15));
+        assert!(h.done_on(d));
+        assert_eq!(h.log[&d].done_at, time(21, 15));
+        // Going over keeps the original finish time; dropping below clears it.
+        h.add_amount(d, 1, time(22, 0));
+        assert_eq!(h.log[&d].done_at, time(21, 15));
+        h.add_amount(d, -2, None);
+        assert_eq!(
+            (h.amount_on(d), h.done_on(d), h.log[&d].done_at),
+            (7, false, None)
+        );
+        h.add_amount(d, -100, None);
+        assert_eq!(h.amount_on(d), 0);
+        assert!(h.log.is_empty());
+        // Toggle on a quantity habit fills it to the target.
+        assert!(h.toggle(d, None));
+        assert_eq!(h.amount_on(d), 8);
+    }
+
+    #[test]
+    fn notes_survive_unmarking() {
+        let d = day(4, 1);
+        let mut h = garden().habits.remove(0);
+        h.toggle(d, None);
+        h.add_note(d, "  ran 5k, felt great ");
+        h.add_note(d, "   ");
+        h.toggle(d, None);
+        assert!(!h.done_on(d));
+        assert_eq!(h.log[&d].notes, vec!["ran 5k, felt great"]);
+        assert_eq!(h.done_days().count(), 0);
+    }
+
+    #[test]
+    fn parses_targets() {
+        assert_eq!(parse_target(""), Ok((1, None)));
+        assert_eq!(parse_target("8"), Ok((8, None)));
+        assert_eq!(parse_target(" 8 glasses "), Ok((8, Some("glasses".into()))));
+        assert_eq!(parse_target("20pages"), Ok((20, Some("pages".into()))));
+        assert!(parse_target("0").is_err());
+        assert!(parse_target("lots").is_err());
+    }
+
+    #[test]
+    fn loads_the_original_format() {
+        let old = r#"{"habits":[{"name":"Read","species":"flower",
+            "schedule":{"kind":"daily"},"created":"2026-01-01",
+            "completions":["2026-01-02","2026-01-03"]}]}"#;
+        let g: Garden = serde_json::from_str(old).unwrap();
+        let h = &g.habits[0];
+        assert_eq!(h.target, 1);
+        assert_eq!(
+            h.done_days().collect::<Vec<_>>(),
+            vec![day(1, 2), day(1, 3)]
+        );
+
+        // Saving writes the new format, which loads back the same.
+        let text = serde_json::to_string(&g).unwrap();
+        assert!(!text.contains("completions") && !text.contains("target"));
+        let again: Garden = serde_json::from_str(&text).unwrap();
+        assert_eq!(again.habits[0].log, h.log);
     }
 }

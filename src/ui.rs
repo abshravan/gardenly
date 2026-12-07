@@ -5,16 +5,17 @@ use std::time::{Duration as StdDuration, Instant};
 use anyhow::Result;
 use chrono::{Duration, Local, NaiveDate, Timelike};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, LineGauge, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::art;
 use crate::creatures::{self, Visitors};
 use crate::growth::{self, Health, Weather};
-use crate::model::{Garden, Habit, Species};
+use crate::journal;
+use crate::model::{self, Garden, Habit, Species};
 use crate::schedule::Schedule;
 use crate::storage;
 
@@ -28,8 +29,40 @@ const FRAME: StdDuration = StdDuration::from_millis(200);
 enum Mode {
     Normal,
     AddName(String),
-    AddSchedule { name: String, input: String },
+    AddSchedule {
+        name: String,
+        input: String,
+    },
+    AddTarget {
+        name: String,
+        schedule: Schedule,
+        input: String,
+    },
+    Note(String),
+    Journal {
+        scroll: u16,
+    },
     ConfirmDelete,
+}
+
+/// What a keypress did to a text field.
+enum Edit {
+    Typing,
+    Submit(String),
+    Cancel,
+}
+
+fn edit_text(input: &mut String, code: KeyCode) -> Edit {
+    match code {
+        KeyCode::Esc => return Edit::Cancel,
+        KeyCode::Enter => return Edit::Submit(input.trim().to_string()),
+        KeyCode::Backspace => {
+            input.pop();
+        }
+        KeyCode::Char(c) => input.push(c),
+        _ => {}
+    }
+    Edit::Typing
 }
 
 struct App {
@@ -89,6 +122,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
         return Ok(());
     }
     let n = app.garden.habits.len();
+    let today = today();
+    let mut save = false;
     match &mut app.mode {
         Mode::Normal => {
             app.message = None;
@@ -106,14 +141,37 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 }
                 KeyCode::Char(' ') | KeyCode::Enter if n > 0 => {
                     let h = &mut app.garden.habits[app.selected];
-                    let done = h.toggle(today());
-                    app.message = Some(if done {
+                    let at = Some(crate::now_time());
+                    app.message = Some(if h.is_quantity() {
+                        let was_done = h.done_on(today);
+                        h.add_amount(today, 1, at);
+                        let full = if h.done_on(today) && !was_done {
+                            " Target reached!"
+                        } else {
+                            ""
+                        };
+                        format!("{}: {}.{full}", h.name, h.progress(today))
+                    } else if h.toggle(today, at) {
                         format!("Watered {}.", h.name)
                     } else {
                         format!("Unwatered {}.", h.name)
                     });
-                    storage::save(&app.garden)?;
+                    save = true;
                 }
+                KeyCode::Char('-') | KeyCode::Backspace if n > 0 => {
+                    let h = &mut app.garden.habits[app.selected];
+                    if h.amount_on(today) > 0 {
+                        if h.is_quantity() {
+                            h.add_amount(today, -1, None);
+                        } else {
+                            h.set_amount(today, 0, None);
+                        }
+                        app.message = Some(format!("{}: {}.", h.name, h.progress(today)));
+                        save = true;
+                    }
+                }
+                KeyCode::Char('n') if n > 0 => app.mode = Mode::Note(String::new()),
+                KeyCode::Char('v') if n > 0 => app.mode = Mode::Journal { scroll: 0 },
                 KeyCode::Char('a') => app.mode = Mode::AddName(String::new()),
                 KeyCode::Char('s') if n > 0 => {
                     let h = &mut app.garden.habits[app.selected];
@@ -123,7 +181,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                         .unwrap_or(0);
                     h.species = Species::ALL[(i + 1) % Species::ALL.len()];
                     app.message = Some(format!("{} is now a {}.", h.name, h.species));
-                    storage::save(&app.garden)?;
+                    save = true;
                 }
                 KeyCode::Char('d') if n > 0 => app.mode = Mode::ConfirmDelete,
                 _ => {}
@@ -134,17 +192,36 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 let h = app.garden.habits.remove(app.selected);
                 app.selected = app.selected.min(app.garden.habits.len().saturating_sub(1));
                 app.message = Some(format!("Removed {}.", h.name));
-                storage::save(&app.garden)?;
+                save = true;
             }
             app.mode = Mode::Normal;
         }
-        Mode::AddName(input) => match key.code {
-            KeyCode::Esc => app.mode = Mode::Normal,
-            KeyCode::Enter => {
-                let name = input.trim().to_string();
-                if name.is_empty() {
-                    app.mode = Mode::Normal;
-                } else if app
+        Mode::Journal { scroll } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+            KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+            _ => app.mode = Mode::Normal,
+        },
+        Mode::Note(input) => match edit_text(input, key.code) {
+            Edit::Typing => {}
+            Edit::Cancel => app.mode = Mode::Normal,
+            Edit::Submit(text) => {
+                if !text.is_empty() {
+                    let h = &mut app.garden.habits[app.selected];
+                    h.add_note(today, &text);
+                    app.message = Some(format!("Noted for {}: {text}", h.name));
+                    save = true;
+                }
+                app.mode = Mode::Normal;
+            }
+        },
+        Mode::AddName(input) => match edit_text(input, key.code) {
+            Edit::Typing => {}
+            Edit::Cancel => app.mode = Mode::Normal,
+            Edit::Submit(name) if name.is_empty() => app.mode = Mode::Normal,
+            Edit::Submit(name) => {
+                if app
                     .garden
                     .habits
                     .iter()
@@ -158,39 +235,52 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                     };
                 }
             }
-            KeyCode::Backspace => {
-                input.pop();
-            }
-            KeyCode::Char(c) => input.push(c),
-            _ => {}
         },
-        Mode::AddSchedule { name, input } => match key.code {
-            KeyCode::Esc => app.mode = Mode::Normal,
-            KeyCode::Enter => {
-                let text = if input.trim().is_empty() {
-                    "daily"
+        Mode::AddSchedule { name, input } => match edit_text(input, key.code) {
+            Edit::Typing => {}
+            Edit::Cancel => app.mode = Mode::Normal,
+            Edit::Submit(text) => {
+                let text = if text.is_empty() {
+                    "daily".into()
                 } else {
-                    input.as_str()
+                    text
                 };
                 match text.parse::<Schedule>() {
                     Ok(schedule) => {
-                        let habit = Habit::new(name, Species::for_name(name), schedule, today());
-                        app.message =
-                            Some(format!("Planted a {} for {}.", habit.species, habit.name));
-                        app.garden.habits.push(habit);
-                        app.selected = app.garden.habits.len() - 1;
-                        app.mode = Mode::Normal;
-                        storage::save(&app.garden)?;
+                        app.message = None;
+                        app.mode = Mode::AddTarget {
+                            name: std::mem::take(name),
+                            schedule,
+                            input: String::new(),
+                        };
                     }
                     Err(e) => app.message = Some(e),
                 }
             }
-            KeyCode::Backspace => {
-                input.pop();
-            }
-            KeyCode::Char(c) => input.push(c),
-            _ => {}
         },
+        Mode::AddTarget {
+            name,
+            schedule,
+            input,
+        } => match edit_text(input, key.code) {
+            Edit::Typing => {}
+            Edit::Cancel => app.mode = Mode::Normal,
+            Edit::Submit(text) => match model::parse_target(&text) {
+                Ok((target, unit)) => {
+                    let habit = Habit::new(name, Species::for_name(name), schedule.clone(), today)
+                        .with_target(target, unit);
+                    app.message = Some(format!("Planted a {} for {}.", habit.species, habit.name));
+                    app.garden.habits.push(habit);
+                    app.selected = app.garden.habits.len() - 1;
+                    app.mode = Mode::Normal;
+                    save = true;
+                }
+                Err(e) => app.message = Some(e),
+            },
+        },
+    }
+    if save {
+        storage::save(&app.garden)?;
     }
     Ok(())
 }
@@ -200,7 +290,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     let [sky, garden, details, footer] = Layout::vertical([
         Constraint::Length(6),
         Constraint::Min(CELL_H),
-        Constraint::Length(7),
+        Constraint::Length(8),
         Constraint::Length(1),
     ])
     .areas(f.area());
@@ -208,6 +298,47 @@ fn draw(f: &mut Frame, app: &mut App) {
     draw_garden(f, garden, app, today);
     draw_details(f, details, app, today);
     draw_footer(f, footer, app);
+    if let Mode::Journal { scroll } = app.mode {
+        let area = garden.union(details).inner(Margin::new(4, 1));
+        draw_journal(f, area, app, today, scroll);
+    }
+}
+
+fn draw_journal(f: &mut Frame, area: Rect, app: &App, today: NaiveDate, scroll: u16) {
+    let Some(h) = app.garden.habits.get(app.selected) else {
+        return;
+    };
+    // The whole history: the journal is for looking back.
+    let days = (today - h.created).num_days().max(0) as u32 + 1;
+    let mut lines: Vec<Line> = journal::lines(&app.garden, Some(app.selected), today, days)
+        .into_iter()
+        .map(|l| {
+            if l.starts_with(' ') || l.is_empty() {
+                Line::raw(l)
+            } else {
+                Line::styled(l, Style::default().add_modifier(Modifier::BOLD))
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(Line::styled(
+            "No notes yet. Press n in the garden to write one for today.",
+            Style::default().fg(Color::Gray),
+        ));
+    }
+    let max_scroll = (lines.len() as u16).saturating_sub(area.height.saturating_sub(2));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(format!(" journal · {} ", h.name))
+        .title_bottom(" ↑↓ scroll · any other key closes ");
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .scroll((scroll.min(max_scroll), 0)),
+        area,
+    );
 }
 
 // ---------- sky: weather from the week's consistency, day/night from the clock
@@ -558,17 +689,20 @@ fn draw_plant(
         Line::from(spans)
     }));
 
+    // The soil darkens as it is watered: all at once for a yes/no habit,
+    // in proportion to the amount for a quantity habit.
     let done = habit.done_on(today);
-    let soil = if done {
-        Color::Rgb(110, 70, 40)
-    } else {
-        Color::Rgb(150, 110, 70)
-    };
-    let soil_char = if done { "≈" } else { "~" };
-    lines.push(Line::styled(
-        soil_char.repeat(inner.width as usize),
-        Style::default().fg(soil),
-    ));
+    let wet = (width * habit.amount_on(today).min(habit.target) as usize) / habit.target as usize;
+    lines.push(Line::from(vec![
+        Span::styled(
+            "≈".repeat(wet),
+            Style::default().fg(Color::Rgb(110, 70, 40)),
+        ),
+        Span::styled(
+            "~".repeat(width - wet),
+            Style::default().fg(Color::Rgb(150, 110, 70)),
+        ),
+    ]));
 
     let name: String = habit.name.chars().take(inner.width as usize).collect();
     let name_style = if done {
@@ -592,7 +726,17 @@ fn draw_plant(
                 mark,
                 Style::default().fg(if done { Color::LightGreen } else { Color::Gray }),
             ),
-            Span::raw(format!(" {}{}", st.streak, st.streak_unit)),
+            Span::raw(if habit.is_quantity() {
+                format!(
+                    " {}/{} {}{}",
+                    habit.amount_on(today),
+                    habit.target,
+                    st.streak,
+                    st.streak_unit
+                )
+            } else {
+                format!(" {}{}", st.streak, st.streak_unit)
+            }),
         ])
         .centered(),
     );
@@ -660,10 +804,15 @@ fn draw_details(f: &mut Frame, area: Rect, app: &App, today: NaiveDate) {
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(
-                "  ·  {} {}  ·  {}",
+                "  ·  {} {}  ·  {}{}",
                 st.stage.label(),
                 h.species,
-                h.schedule
+                h.schedule,
+                match (&h.unit, h.is_quantity()) {
+                    (Some(u), _) => format!("  ·  {} {u} a day", h.target),
+                    (None, true) => format!("  ·  {} a day", h.target),
+                    _ => String::new(),
+                }
             )),
         ]),
         Line::from(vec![
@@ -677,10 +826,13 @@ fn draw_details(f: &mut Frame, area: Rect, app: &App, today: NaiveDate) {
                 st.health.label(),
                 Style::default().fg(health_color(st.health)),
             ),
-            Span::raw(format!("  ·  {} total", h.completions.len())),
+            Span::raw(match h.done_days().count() {
+                1 => "  ·  1 day done".to_string(),
+                n => format!("  ·  {n} days done"),
+            }),
         ]),
     ];
-    // Last four weeks: ● done, · missed, ' ' rest day, oldest first.
+    // Last four weeks, oldest first: ● done, ◐ partly done, · missed or rest.
     let days = 28;
     let mut strip = vec![Span::raw("last 4 weeks ")];
     for back in (0..days).rev() {
@@ -689,6 +841,8 @@ fn draw_details(f: &mut Frame, area: Rect, app: &App, today: NaiveDate) {
             (" ", Style::default())
         } else if h.done_on(d) {
             ("●", Style::default().fg(Color::LightGreen))
+        } else if h.amount_on(d) > 0 {
+            ("◐", Style::default().fg(Color::Rgb(190, 200, 80)))
         } else if d == today {
             ("○", Style::default().fg(Color::Gray))
         } else if h.schedule.is_scheduled(d) && !matches!(h.schedule, Schedule::PerWeek { .. }) {
@@ -699,6 +853,31 @@ fn draw_details(f: &mut Frame, area: Rect, app: &App, today: NaiveDate) {
         strip.push(Span::styled(c, s));
     }
     lines.push(Line::from(strip));
+
+    // Today: a watering-can gauge for quantity habits (drawn below), or
+    // when a yes/no habit was done.
+    let entry = h.log.get(&today);
+    let at = entry
+        .and_then(|e| e.done_at)
+        .map(|t| t.format(" at %H:%M").to_string())
+        .unwrap_or_default();
+    lines.push(if h.is_quantity() {
+        Line::raw("")
+    } else if h.done_on(today) {
+        Line::from(vec![
+            Span::raw("today "),
+            Span::styled(format!("done{at}"), Style::default().fg(Color::LightGreen)),
+        ])
+    } else {
+        Line::raw("today not yet")
+    });
+    let notes = entry.map(|e| e.notes.join(" · ")).unwrap_or_default();
+    lines.push(if notes.is_empty() {
+        Line::styled("note  (n to add one)", Style::default().fg(Color::DarkGray))
+    } else {
+        Line::from(vec![Span::raw("note  "), Span::raw(notes)])
+    });
+
     let mut hint = String::from(match st.health {
         Health::Thirsty => "It's getting thirsty.",
         Health::Wilting => "It's wilting, and a bug has moved in. Water it to chase the bug away.",
@@ -720,7 +899,25 @@ fn draw_details(f: &mut Frame, area: Rect, app: &App, today: NaiveDate) {
             .fg(Color::Gray)
             .add_modifier(Modifier::ITALIC),
     ));
+    let inner = block.inner(area);
     f.render_widget(Paragraph::new(lines).block(block), area);
+
+    if h.is_quantity() && inner.height > 3 {
+        let amount = h.amount_on(today);
+        let ratio = (amount as f64 / h.target as f64).min(1.0);
+        let color = if ratio >= 1.0 {
+            Color::LightGreen
+        } else {
+            Color::LightBlue
+        };
+        let gauge = LineGauge::default()
+            .ratio(ratio)
+            .label(format!("today {}{at} ", h.progress(today)))
+            .filled_style(Style::default().fg(color))
+            .unfilled_style(Style::default().fg(Color::DarkGray));
+        let row = Rect::new(inner.x, inner.y + 3, inner.width.min(48), 1);
+        f.render_widget(gauge, row);
+    }
 }
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
@@ -736,6 +933,17 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 " {input}█   daily · weekdays · mon,wed,fri · 3/week  [daily]"
             )),
         ]),
+        Mode::AddTarget { input, .. } => Line::from(vec![
+            Span::styled(" target ", accent),
+            Span::raw(format!(
+                " {input}█   a daily amount like '8 glasses', or enter for yes/no"
+            )),
+        ]),
+        Mode::Note(input) => Line::from(vec![
+            Span::styled(" note ", accent),
+            Span::raw(format!(" {input}█   (enter: save, esc: cancel)")),
+        ]),
+        Mode::Journal { .. } => Line::raw(""),
         Mode::ConfirmDelete => Line::from(vec![
             Span::styled(" delete ", Style::default().fg(Color::Black).bg(Color::Red)),
             Span::raw(format!(
@@ -748,7 +956,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             )),
         ]),
         Mode::Normal => Line::from(vec![Span::raw(
-            " ←↑↓→ move · space water · a add · s species · d delete · q quit",
+            " space water · - undo · n note · v journal · a add · s species · d delete · q quit",
         )])
         .style(Style::default().fg(Color::Gray)),
     };

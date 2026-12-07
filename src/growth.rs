@@ -1,4 +1,4 @@
-//! Growth and health are pure functions of a habit's completions and today's
+//! Growth and health are pure functions of a habit's log and today's
 //! date, which keeps them easy to test.
 
 use chrono::{Datelike, Duration, NaiveDate};
@@ -48,9 +48,15 @@ impl Health {
     }
 }
 
-/// Lifetime completions determine size: a plant never shrinks, it wilts.
+/// Growth points: one per day the target was met, and half a point per day
+/// with partial progress, so hitting the full target grows a plant more.
+pub fn growth_points(habit: &Habit) -> usize {
+    habit.done_days().count() + habit.partial_days() / 2
+}
+
+/// Lifetime growth determines size: a plant never shrinks, it wilts.
 pub fn stage(habit: &Habit) -> Stage {
-    match habit.completions.len() {
+    match growth_points(habit) {
         0 => Stage::Seed,
         1..=2 => Stage::Sprout,
         3..=9 => Stage::Young,
@@ -70,8 +76,9 @@ fn weekly_target(habit: &Habit, times: u8, monday: NaiveDate) -> usize {
 
 fn completions_in_week(habit: &Habit, monday: NaiveDate) -> usize {
     habit
-        .completions
+        .log
         .range(monday..=monday + Duration::days(6))
+        .filter(|(_, e)| e.amount >= habit.target)
         .count()
 }
 
@@ -254,7 +261,9 @@ mod tests {
 
     fn habit(sched: &str, created: NaiveDate, done: &[NaiveDate]) -> Habit {
         let mut h = Habit::new("h", Species::Fern, sched.parse().unwrap(), created);
-        h.completions.extend(done.iter().copied());
+        for &day in done {
+            h.complete(day);
+        }
         h
     }
 
@@ -275,7 +284,7 @@ mod tests {
         let s = status(&h, d(12, 7));
         assert_eq!((s.streak, s.missed, s.health), (3, 0, Health::Healthy));
         let mut h2 = h.clone();
-        h2.toggle(d(12, 7));
+        h2.toggle(d(12, 7), None);
         assert_eq!(status(&h2, d(12, 7)).streak, 4);
     }
 
@@ -378,7 +387,7 @@ mod tests {
         let mut h = habit("daily", d(1, 1), &[]);
         let mut stages = vec![stage(&h)];
         for i in 0..30 {
-            h.completions.insert(d(1, 1) + Duration::days(i));
+            h.complete(d(1, 1) + Duration::days(i));
             stages.push(stage(&h));
         }
         assert_eq!(stages[1], Stage::Sprout);
@@ -386,6 +395,21 @@ mod tests {
         assert_eq!(stages[10], Stage::Mature);
         assert_eq!(stages[30], Stage::Blooming);
         assert!(stages.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn partial_days_grow_half_as_much() {
+        let mut h = habit("daily", d(1, 1), &[]).with_target(8, None);
+        for i in 0..6 {
+            h.add_amount(d(1, 1) + Duration::days(i), 4, None);
+        }
+        assert_eq!(growth_points(&h), 3);
+        assert_eq!(stage(&h), Stage::Young);
+        // Partial days don't count as done, so they don't make a streak.
+        assert_eq!(status(&h, d(1, 7)).streak, 0);
+        h.add_amount(d(1, 7), 8, None);
+        assert_eq!(growth_points(&h), 4);
+        assert_eq!(status(&h, d(1, 7)).streak, 1);
     }
 
     #[test]

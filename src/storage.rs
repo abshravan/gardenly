@@ -4,9 +4,21 @@
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::model::Garden;
+
+/// File format written by this version. 1 stored plain `completions` dates;
+/// 2 stores a `log` of entries with amounts, notes and times. Older files
+/// still load: the habit deserializer converts them.
+pub const FORMAT_VERSION: u32 = 2;
+
+#[derive(serde::Serialize)]
+struct File<'a> {
+    version: u32,
+    #[serde(flatten)]
+    garden: &'a Garden,
+}
 
 pub fn garden_path() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("GARDEN_FILE") {
@@ -20,8 +32,24 @@ pub fn garden_path() -> Result<PathBuf> {
 pub fn load() -> Result<Garden> {
     let path = garden_path()?;
     match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .with_context(|| format!("could not parse {}", path.display())),
+        Ok(text) => {
+            #[derive(serde::Deserialize)]
+            struct Version {
+                #[serde(default)]
+                version: u32,
+            }
+            let v: Version = serde_json::from_str(&text)
+                .with_context(|| format!("could not parse {}", path.display()))?;
+            if v.version > FORMAT_VERSION {
+                bail!(
+                    "{} was written by a newer version of garden (format {}); please upgrade",
+                    path.display(),
+                    v.version
+                );
+            }
+            serde_json::from_str(&text)
+                .with_context(|| format!("could not parse {}", path.display()))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Garden::default()),
         Err(e) => Err(e).with_context(|| format!("could not read {}", path.display())),
     }
@@ -34,7 +62,10 @@ pub fn save(garden: &Garden) -> Result<()> {
         fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     }
     let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(garden)?;
+    let text = serde_json::to_string_pretty(&File {
+        version: FORMAT_VERSION,
+        garden,
+    })?;
     fs::write(&tmp, text).with_context(|| format!("could not write {}", tmp.display()))?;
     fs::rename(&tmp, &path).with_context(|| format!("could not replace {}", path.display()))?;
     Ok(())

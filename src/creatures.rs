@@ -144,8 +144,9 @@ mod tests {
     /// and including `last`.
     fn habit(name: &str, last: NaiveDate, days: i64) -> Habit {
         let mut h = Habit::new(name, Species::Flower, Schedule::Daily, d(1, 1));
-        h.completions
-            .extend((0..days).map(|i| last - Duration::days(i)));
+        for i in 0..days {
+            h.complete(last - Duration::days(i));
+        }
         h
     }
 
@@ -156,12 +157,12 @@ mod tests {
             habits: vec![habit("a", today, 1), habit("b", today, 0)],
         };
         assert!(!visitors(&g, today).butterfly);
-        g.habits[1].toggle(today);
+        g.habits[1].toggle(today, None);
         assert!(visitors(&g, today).butterfly);
 
         // A weekend-only habit resting today doesn't block the butterfly.
         let mut rest = Habit::new("w", Species::Tree, "weekends".parse().unwrap(), d(1, 1));
-        rest.completions.insert(d(12, 6));
+        rest.complete(d(12, 6));
         g.habits.push(rest);
         assert!(visitors(&g, today).butterfly);
 
@@ -193,11 +194,11 @@ mod tests {
         assert!(has_bird(&st(30)));
 
         let mut weekly = Habit::new("w", Species::Tree, "1/week".parse().unwrap(), d(1, 1));
-        weekly
-            .completions
-            .extend((0..5).map(|w| today - Duration::days(7 * w)));
+        for w in 0..5 {
+            weekly.complete(today - Duration::days(7 * w));
+        }
         assert!(has_bird(&growth::status(&weekly, today)));
-        weekly.completions.remove(&(today - Duration::days(28)));
+        weekly.set_amount(today - Duration::days(28), 0, None);
         assert!(!has_bird(&growth::status(&weekly, today)));
     }
 
@@ -212,7 +213,7 @@ mod tests {
         assert_eq!(bugs_on(&h, 2), 1); // 2 misses: wilting
         assert_eq!(bugs_on(&h, 3), 1); // 3 misses: wilting
         assert_eq!(bugs_on(&h, 4), 2); // 4 misses: withered
-        h.toggle(today + Duration::days(4));
+        h.toggle(today + Duration::days(4), None);
         assert_eq!(bugs_on(&h, 4), 0);
     }
 
