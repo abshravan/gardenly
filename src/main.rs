@@ -4,6 +4,7 @@ mod creatures;
 mod growth;
 mod insights;
 mod journal;
+mod lsystem;
 mod model;
 mod schedule;
 mod storage;

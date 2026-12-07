@@ -7,7 +7,9 @@ use chrono::{Datelike, Duration, Local, NaiveDate, Timelike};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, LineGauge, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
@@ -17,14 +19,36 @@ use crate::creatures::{self, Visitors};
 use crate::growth::{self, Health, Weather};
 use crate::insights::{self, Tone};
 use crate::journal;
+use crate::lsystem;
 use crate::model::{self, Garden, Habit, Species};
 use crate::schedule::Schedule;
 use crate::storage;
 
-const CELL_W: u16 = 15;
-/// Plant cells: border, an air row for creatures, 4 rows of plant, soil,
-/// name, streak, border.
-const CELL_H: u16 = 10;
+const CELL_W: u16 = 16;
+/// Plant cells: border, an air row for creatures, the plant, soil, name,
+/// streak, border.
+const CELL_H: u16 = 6 + PLANT_ROWS;
+/// Rows of the cell the plant itself grows in.
+const PLANT_ROWS: u16 = 6;
+
+/// How plants are drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlantStyle {
+    /// Procedural L-system plants in braille: every plant unique.
+    LSystem,
+    /// Hand-drawn ASCII art, for terminals or fonts without braille.
+    Ascii,
+}
+
+impl PlantStyle {
+    /// GARDEN_PLANTS=ascii picks the ASCII plants.
+    fn from_env() -> PlantStyle {
+        match std::env::var("GARDEN_PLANTS") {
+            Ok(v) if v.eq_ignore_ascii_case("ascii") => PlantStyle::Ascii,
+            _ => PlantStyle::LSystem,
+        }
+    }
+}
 /// How often auto-tracked habits re-read git while the garden is open.
 const SYNC_EVERY: StdDuration = StdDuration::from_secs(5 * 60);
 /// Animation frame length.
@@ -83,6 +107,7 @@ struct App {
     quit: bool,
     started: Instant,
     last_sync: Option<Instant>,
+    plant_style: PlantStyle,
 }
 
 impl App {
@@ -109,6 +134,7 @@ fn event_loop(terminal: &mut DefaultTerminal, garden: Garden) -> Result<()> {
         quit: false,
         started: Instant::now(),
         last_sync: None,
+        plant_style: PlantStyle::from_env(),
     };
     while !app.quit {
         if app.last_sync.is_none_or(|t| t.elapsed() >= SYNC_EVERY) {
@@ -206,6 +232,16 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 }
                 KeyCode::Char('n') if n > 0 => app.mode = Mode::Note(String::new()),
                 KeyCode::Char('v') if n > 0 => app.mode = Mode::Journal { scroll: 0 },
+                KeyCode::Char('p') => {
+                    app.plant_style = match app.plant_style {
+                        PlantStyle::LSystem => PlantStyle::Ascii,
+                        PlantStyle::Ascii => PlantStyle::LSystem,
+                    };
+                    app.message = Some(match app.plant_style {
+                        PlantStyle::LSystem => "Procedural plants.".into(),
+                        PlantStyle::Ascii => "ASCII plants.".into(),
+                    });
+                }
                 KeyCode::Char('r') => {
                     let this = crate::schedule::week_start(today);
                     let ago = (this - insights::review_monday(today, None)).num_weeks() as u32;
@@ -714,6 +750,7 @@ fn draw_garden(f: &mut Frame, area: Rect, app: &mut App, today: NaiveDate) {
             tick,
             visitors,
             butterfly: butterfly_on == Some(i),
+            style: app.plant_style,
         };
         draw_plant(f, cell, habit, i == app.selected, today, scene);
     }
@@ -725,6 +762,7 @@ struct Scene {
     tick: u64,
     visitors: Visitors,
     butterfly: bool,
+    style: PlantStyle,
 }
 
 fn draw_plant(
@@ -765,27 +803,34 @@ fn draw_plant(
     let seed = creatures::name_seed(&habit.name);
     let mut lines = vec![air_row(&st, width, seed, scene)];
 
-    let pad = width.saturating_sub(art::PLANT_W) / 2;
-    let rows: Vec<String> = art::plant(habit.species, st.stage)
-        .iter()
-        .map(|row| art::apply_health(row, st.health))
-        .collect();
-    let bugs = creatures::pest_spots(&rows, creatures::pests(&st), seed);
     let bug_style = Style::default()
         .fg(Color::LightRed)
         .add_modifier(Modifier::BOLD);
-    lines.extend(rows.iter().enumerate().map(|(r, row)| {
-        let mut spans = vec![Span::raw(" ".repeat(pad))];
-        spans.extend(row.chars().enumerate().map(|(c, ch)| {
-            if bugs.contains(&(r, c)) {
-                Span::styled(creatures::BUG.to_string(), bug_style)
-            } else {
-                let s = if "@O*o".contains(ch) { bloom } else { stem };
-                Span::styled(ch.to_string(), s)
-            }
-        }));
-        Line::from(spans)
-    }));
+    match scene.style {
+        // The canvas is drawn over these blank rows below.
+        PlantStyle::LSystem => lines.extend((0..PLANT_ROWS).map(|_| Line::raw(""))),
+        PlantStyle::Ascii => {
+            let pad = width.saturating_sub(art::PLANT_W) / 2;
+            let rows: Vec<String> = art::plant(habit.species, st.stage)
+                .iter()
+                .map(|row| art::apply_health(row, st.health))
+                .collect();
+            let bugs = creatures::pest_spots(&rows, creatures::pests(&st), seed);
+            lines.extend((art::PLANT_H as u16..PLANT_ROWS).map(|_| Line::raw("")));
+            lines.extend(rows.iter().enumerate().map(|(r, row)| {
+                let mut spans = vec![Span::raw(" ".repeat(pad))];
+                spans.extend(row.chars().enumerate().map(|(c, ch)| {
+                    if bugs.contains(&(r, c)) {
+                        Span::styled(creatures::BUG.to_string(), bug_style)
+                    } else {
+                        let s = if "@O*o".contains(ch) { bloom } else { stem };
+                        Span::styled(ch.to_string(), s)
+                    }
+                }));
+                Line::from(spans)
+            }));
+        }
+    }
 
     // The soil darkens as it is watered: all at once for a yes/no habit,
     // in proportion to the amount for a quantity habit.
@@ -839,6 +884,97 @@ fn draw_plant(
         .centered(),
     );
     f.render_widget(Paragraph::new(lines), inner);
+
+    if scene.style == PlantStyle::LSystem && inner.height > 1 {
+        let rows = PLANT_ROWS.min(inner.height - 1);
+        let area = Rect::new(inner.x, inner.y + 1, inner.width, rows);
+        draw_lsystem(f, area, habit, &st, seed, (stem, bloom, bug_style));
+    }
+}
+
+/// Dots filling a circle, for flower heads.
+fn disc(cx: f64, cy: f64, r: f64) -> Vec<(f64, f64)> {
+    let step = 0.5;
+    let n = (r / step).ceil() as i32;
+    let mut pts = vec![(cx, cy)];
+    for i in -n..=n {
+        for j in -n..=n {
+            let (dx, dy) = (i as f64 * step, j as f64 * step);
+            if dx * dx + dy * dy <= r * r {
+                pts.push((cx + dx, cy + dy));
+            }
+        }
+    }
+    pts
+}
+
+/// Draw the habit's procedural plant in braille, 2×4 dots per cell.
+fn draw_lsystem(
+    f: &mut Frame,
+    area: Rect,
+    habit: &Habit,
+    st: &growth::Status,
+    seed: u64,
+    (stem, bloom, bug_style): (Style, Style, Style),
+) {
+    let (w, h) = (area.width as f64 * 2.0, area.height as f64 * 4.0);
+    let shape = lsystem::grow(habit.species, st.stage, st.health, seed, w, h);
+    let stem_color = match (habit.species, st.health) {
+        // Healthy trees get a brown trunk under green leaves.
+        (Species::Tree, Health::Thriving | Health::Healthy) => Color::Rgb(150, 105, 60),
+        _ => stem.fg.unwrap_or(Color::Green),
+    };
+    let leaf_color = match st.health {
+        Health::Thriving => Color::LightGreen,
+        Health::Healthy => Color::Green,
+        _ => stem_color,
+    };
+    let bloom_color = bloom.fg.unwrap_or(Color::White);
+    // Bugs on neglected plants sit on branch tips, picked from the name.
+    let mut rng = lsystem::Rng::new(seed);
+    let mut bugs: Vec<(f64, f64)> = Vec::new();
+    for _ in 0..creatures::pests(st) {
+        if shape.tips.is_empty() {
+            break;
+        }
+        let tip = shape.tips[(rng.next_u64() % shape.tips.len() as u64) as usize];
+        if !bugs.contains(&tip) {
+            bugs.push(tip);
+        }
+    }
+    let canvas = Canvas::default()
+        .marker(Marker::Braille)
+        .x_bounds([0.0, w])
+        .y_bounds([0.0, h])
+        .paint(|ctx| {
+            // Stems and leaves share a layer: a braille layer replaces whole
+            // cells, so a separate leaf layer would erase stem dots.
+            for s in &shape.stems {
+                ctx.draw(&CanvasLine::new(s.x1, s.y1, s.x2, s.y2, stem_color));
+            }
+            for s in &shape.leaves {
+                ctx.draw(&CanvasLine::new(s.x1, s.y1, s.x2, s.y2, leaf_color));
+            }
+            ctx.layer();
+            for b in &shape.blooms {
+                ctx.draw(&Points {
+                    coords: &disc(b.x, b.y, b.r),
+                    color: bloom_color,
+                });
+                // Sunflowers have a dark seed head. A braille cell has one
+                // colour, so it's a single dot inside a cell of petals.
+                if habit.species == Species::Sunflower {
+                    ctx.draw(&Points {
+                        coords: &[(b.x, b.y)],
+                        color: Color::Rgb(120, 75, 30),
+                    });
+                }
+            }
+            for &(x, y) in &bugs {
+                ctx.print(x, y, Span::styled(creatures::BUG.to_string(), bug_style));
+            }
+        });
+    f.render_widget(canvas, area);
 }
 
 /// The row above a plant: bees over healthy blooms, the butterfly, and a
@@ -1068,7 +1204,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
                 ));
             }
             spans.push(Span::raw(
-                " space water · - undo · n note · v journal · r review · a add · s species · d delete · q quit",
+                " space water · - undo · n note · v journal · r review · a add · s species · p plants · d delete · q quit",
             ));
             Line::from(spans).style(Style::default().fg(Color::Gray))
         }

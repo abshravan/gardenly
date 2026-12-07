@@ -4,24 +4,7 @@ A habit tracker for the terminal where every habit is a plant. Keep a habit and
 its plant grows; skip it and the plant wilts. Built with
 [ratatui](https://ratatui.rs).
 
-```
-╭ Terminal Garden · Mon 7 Dec · partly cloudy · 73% kept · 12:04 ───────────╮
-│                     \ | /                                                 │
-│                    -- O --.--.                                            │
-│                     / | .(    ).                                          │
-│                        (___.__)_)                                         │
-╰───────────────────────────────────────────────────────────────────────────╯
-╭ garden ───────────────────────────────────────────────────────────────────╮
-│╭─────────────╮╭─────────────╮┏━━━━━━━━━━━━━┓╭─────────────╮               │
-││             ││             │┃   (@) (@)   ┃│             │               │
-││      .      ││             │┃    \(@)/    ┃│      _      │               │
-││      |      ││     \ /     │┃     \|/     ┃│     | |     │               │
-││     \|      ││      |      │┃      |      ┃│     | |     │               │
-││≈≈≈≈≈≈≈≈≈≈≈≈≈││~~~~~~~~~~~~~│┃~~~~~~~~~~~~~┃│~~~~~~~~~~~~~│               │
-││   Reading   ││  Exercise   │┃  Meditate   ┃│   Journal   │               │
-││    ✓ 7d     ││    ○ 0wk    │┃    ○ 40d    ┃│    ○ 0d     │               │
-│╰─────────────╯╰─────────────╯┗━━━━━━━━━━━━━┛╰─────────────╯               │
-```
+![Terminal Garden: procedural plants in braille under a partly cloudy sky](docs/garden.png)
 
 ## Install
 
@@ -45,6 +28,7 @@ Run `garden` with no arguments to open the garden.
 | `r`            | Weekly review (`←→` changes week)   |
 | `a`            | Plant a new habit                   |
 | `s`            | Cycle the plant's species           |
+| `p`            | Switch between procedural and ASCII plants |
 | `d`            | Remove the plant (asks to confirm)  |
 | `q` / `esc`    | Quit                                |
 
@@ -207,6 +191,27 @@ days left to reach the target.
   back. A missed week wilts an N-per-week plant. Keep a 7-day (or 4-week) streak
   and the plant is *thriving*.
 
+### Procedural plants
+
+Every plant is grown from an L-system: a small grammar of rewrite rules,
+drawn by a turtle in braille on ratatui's Canvas (2×4 dots per character).
+
+* **Unique per habit:** the habit's name seeds which rule variant each branch
+  picks and how far each turn wobbles. Two ferns never look alike, and a
+  plant looks the same every time you open the garden.
+* **Grows, doesn't reshuffle:** each growth stage is one more rewrite. Random
+  choices are drawn in expansion order, so a mature plant is literally the
+  young one rewritten again.
+* **Health:** thirsty and wilting branches bend toward the ground, and
+  withered plants lose their leaves and flowers and turn grey.
+* **Species:** ferns branch into fronds, flowers grow leaves and one or more
+  heads, sunflowers grow a tall stem and a big yellow head with a dark
+  centre, cacti grow right-angled arms, and trees spread a crown that
+  blossoms pink once blooming.
+
+Press `p` for the original hand-drawn ASCII plants, or start with
+`GARDEN_PLANTS=ascii garden` if your terminal font has no braille.
+
 ### Visitors
 
 The garden has creatures in it. Rewards:
@@ -287,15 +292,15 @@ cargo test
 Growth, health, schedules and weather are pure functions of dates, so they are
 unit tested in `src/growth.rs`, `src/schedule.rs`, `src/creatures.rs`,
 `src/model.rs` (including loading the original file format), `src/journal.rs`,
-`src/insights.rs` and `src/auto.rs`. The git tests create throwaway
+`src/insights.rs`, `src/auto.rs` and `src/lsystem.rs`. The git tests create throwaway
 repositories, so `git` must be installed.
 
 ## Roadmap
 
 Done: flexible schedules, CLI logging, shell prompt widget, weather, day/night
 cycle, creatures as rewards, pests for neglect, quantity habits, journal notes
-with timestamps, weekly review, time-of-day heatmap, git auto-tracking, tests
-for growth logic.
+with timestamps, weekly review, time-of-day heatmap, git auto-tracking,
+L-system procedural plants, tests for growth logic.
 
-Next ideas: more auto-tracking sources (a notes folder, fitness exports), a
-correlation finder, L-system procedural plants, and SSH visit mode.
+Next ideas: SSH visit mode, more auto-tracking sources (a notes folder,
+fitness exports), and a correlation finder.
