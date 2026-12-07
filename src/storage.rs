@@ -63,12 +63,19 @@ pub fn save(garden: &Garden) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     }
-    let tmp = path.with_extension("json.tmp");
+    // A temp file of its own, so two saves at once (the garden open while a
+    // prompt syncs, say) can't rename each other's file away.
+    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}-{n}.tmp", std::process::id()));
     let text = serde_json::to_string_pretty(&File {
         version: FORMAT_VERSION,
         garden,
     })?;
     fs::write(&tmp, text).with_context(|| format!("could not write {}", tmp.display()))?;
-    fs::rename(&tmp, &path).with_context(|| format!("could not replace {}", path.display()))?;
+    fs::rename(&tmp, &path).with_context(|| {
+        let _ = fs::remove_file(&tmp);
+        format!("could not replace {}", path.display())
+    })?;
     Ok(())
 }

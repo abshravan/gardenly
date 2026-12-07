@@ -1,10 +1,16 @@
 //! The ratatui garden view.
 
+mod effects;
+mod form;
+
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::Result;
 use chrono::{Datelike, Duration, Local, NaiveDate, Timelike};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
@@ -20,9 +26,12 @@ use crate::growth::{self, Health, Weather};
 use crate::insights::{self, Tone};
 use crate::journal;
 use crate::lsystem;
-use crate::model::{self, Garden, Habit, Species};
+use crate::model::{Garden, Habit, Species};
 use crate::schedule::Schedule;
 use crate::storage;
+
+use effects::{Effect, Kind};
+use form::{Form, Outcome, STARTERS};
 
 const CELL_W: u16 = 16;
 /// Plant cells: border, an air row for creatures, the plant, soil, name,
@@ -53,19 +62,33 @@ impl PlantStyle {
 const SYNC_EVERY: StdDuration = StdDuration::from_secs(5 * 60);
 /// Animation frame length.
 const FRAME: StdDuration = StdDuration::from_millis(200);
+/// Frame length while a watering or sparkle effect plays.
+const FAST_FRAME: StdDuration = StdDuration::from_millis(40);
+/// How long a message stays in the footer.
+const TOAST: StdDuration = StdDuration::from_secs(6);
+/// Digits typed within this long of each other make one number.
+const NUMBER_GAP: StdDuration = StdDuration::from_millis(1200);
+
+/// Something on screen that can be clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    Plant(usize),
+    /// A day in the four-week strip, as days back from today.
+    Day(i64),
+    /// Acts like pressing the key.
+    Key(KeyCode),
+    /// A field of the habit form.
+    Field(usize),
+    /// A field's ◂ ▸ arrows.
+    Step(usize, isize),
+    Starter(usize),
+}
 
 enum Mode {
     Normal,
-    AddName(String),
-    AddSchedule {
-        name: String,
-        input: String,
-    },
-    AddTarget {
-        name: String,
-        schedule: Schedule,
-        input: String,
-    },
+    Form(Form),
+    /// Jump to a habit by typing part of its name.
+    Find(String),
     Note(String),
     Journal {
         scroll: u16,
@@ -111,10 +134,13 @@ struct App {
     plant_style: PlantStyle,
     /// Days back from today that watering and notes apply to.
     back: i64,
-    /// The habit the add form is editing, if it is editing one.
-    editing: Option<usize>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    /// Clickable areas from the last frame, topmost last.
+    hits: Vec<(Rect, Hit)>,
+    effects: Vec<Effect>,
+    /// A number being typed for a quantity habit, and when its last digit came.
+    number: Option<(u32, Instant)>,
 }
 
 /// The garden before a change, to go back to.
@@ -126,6 +152,26 @@ struct Snapshot {
 }
 
 impl App {
+    fn new(garden: Garden) -> App {
+        App {
+            garden,
+            selected: 0,
+            mode: Mode::Normal,
+            message: None,
+            columns: 1,
+            quit: false,
+            started: Instant::now(),
+            last_sync: None,
+            plant_style: PlantStyle::from_env(),
+            back: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            hits: Vec::new(),
+            effects: Vec::new(),
+            number: None,
+        }
+    }
+
     /// The day being viewed.
     fn day(&self, today: NaiveDate) -> NaiveDate {
         today - Duration::days(self.back)
@@ -139,39 +185,130 @@ impl App {
 
 pub fn run(garden: Garden) -> Result<()> {
     let mut terminal = ratatui::init();
+    // Clicks and the scroll wheel. Turned off again on exit, and on a panic
+    // before ratatui's own hook restores the screen.
+    let _ = crossterm::execute!(std::io::stdout(), EnableMouseCapture);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+        hook(info);
+    }));
     let result = event_loop(&mut terminal, garden);
+    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
 
 fn event_loop(terminal: &mut DefaultTerminal, garden: Garden) -> Result<()> {
-    let mut app = App {
-        garden,
-        selected: 0,
-        mode: Mode::Normal,
-        message: None,
-        columns: 1,
-        quit: false,
-        started: Instant::now(),
-        last_sync: None,
-        plant_style: PlantStyle::from_env(),
-        back: 0,
-        editing: None,
-        undo: Vec::new(),
-        redo: Vec::new(),
-    };
+    let mut app = App::new(garden);
+    // The message on show and when it appeared, so it can fade.
+    let mut toast: (Option<String>, Instant) = (None, Instant::now());
     while !app.quit {
         if app.last_sync.is_none_or(|t| t.elapsed() >= SYNC_EVERY) {
             sync(&mut app)?;
         }
-        terminal.draw(|f| draw(f, &mut app))?;
-        // Wake up every frame to animate creatures and keep the clock current.
-        if event::poll(FRAME)?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            handle_key(&mut app, key)?;
+        if app.message != toast.0 {
+            toast = (app.message.clone(), Instant::now());
+        } else if app.message.is_some() && toast.1.elapsed() > TOAST {
+            app.message = None;
+            toast.0 = None;
         }
+        let now = Instant::now();
+        app.effects.retain(|e| !e.finished(now));
+        terminal.draw(|f| draw(f, &mut app))?;
+        // Wake up every frame to animate creatures and keep the clock
+        // current, and faster while an effect plays.
+        let wait = if app.effects.is_empty() {
+            FRAME
+        } else {
+            FAST_FRAME
+        };
+        if event::poll(wait)? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => handle_key(&mut app, key)?,
+                Event::Mouse(m) => handle_mouse(&mut app, m)?,
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Clicks select and water plants, pick days, press buttons and focus form
+/// fields; the wheel moves between plants or scrolls.
+fn handle_mouse(app: &mut App, m: MouseEvent) -> Result<()> {
+    let press = |app: &mut App, code: KeyCode| handle_key(app, KeyEvent::from(code));
+    let hit = app
+        .hits
+        .iter()
+        .rev()
+        .find(|(r, _)| r.contains(ratatui::layout::Position::new(m.column, m.row)))
+        .map(|(_, h)| *h);
+    let normal = matches!(app.mode, Mode::Normal);
+    match m.kind {
+        MouseEventKind::Down(MouseButton::Left) => match hit {
+            Some(Hit::Plant(i)) if normal && i == app.selected => press(app, KeyCode::Char(' '))?,
+            Some(Hit::Plant(i)) => {
+                if matches!(app.mode, Mode::Find(_)) {
+                    app.mode = Mode::Normal;
+                }
+                app.selected = i;
+            }
+            Some(Hit::Day(back)) if normal => {
+                app.back = back;
+                app.message = Some(viewing(app.day(today()), today()));
+            }
+            Some(Hit::Key(code)) => press(app, code)?,
+            Some(Hit::Field(i)) => {
+                if let Mode::Form(form) = &mut app.mode {
+                    form.field = i;
+                }
+            }
+            Some(Hit::Step(i, dir)) => {
+                if let Mode::Form(form) = &mut app.mode {
+                    form.field = i;
+                    form.cycle(dir);
+                }
+            }
+            Some(Hit::Starter(i)) if normal => {
+                app.selected = i;
+                press(app, KeyCode::Enter)?;
+            }
+            // A click outside a window that only shows something closes it.
+            None if matches!(
+                app.mode,
+                Mode::Help | Mode::Journal { .. } | Mode::Review { .. }
+            ) =>
+            {
+                app.mode = Mode::Normal
+            }
+            _ => {}
+        },
+        MouseEventKind::Down(MouseButton::Right) => {
+            if let (Some(Hit::Plant(i)), true) = (hit, normal) {
+                app.selected = i;
+                press(app, KeyCode::Char('-'))?;
+            }
+        }
+        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+            let down = m.kind == MouseEventKind::ScrollDown;
+            let code = match (&app.mode, down) {
+                (Mode::Normal, _) if app.garden.habits.is_empty() => {
+                    if down {
+                        KeyCode::Down
+                    } else {
+                        KeyCode::Up
+                    }
+                }
+                (Mode::Normal, true) => KeyCode::Right,
+                (Mode::Normal, false) => KeyCode::Left,
+                (Mode::Journal { .. } | Mode::Review { .. } | Mode::Form(_), true) => KeyCode::Down,
+                (Mode::Journal { .. } | Mode::Review { .. } | Mode::Form(_), false) => KeyCode::Up,
+                _ => return Ok(()),
+            };
+            press(app, code)?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -217,14 +354,96 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
     let at = (day == today).then(crate::now_time);
     let before = app.garden.clone();
     let selected_before = app.selected;
+    let all_done_before = creatures::visitors(&app.garden, today).butterfly;
     // `changed`: an undoable edit to save; `store`: save without an undo step.
     let (mut changed, mut store) = (false, false);
+    let typing_number = app.number.take();
     match &mut app.mode {
+        // An empty garden offers habits to start with.
+        Mode::Normal if n == 0 => {
+            app.message = None;
+            let last = STARTERS.len(); // "something else"
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
+                KeyCode::Char('?') => app.mode = Mode::Help,
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                    app.selected = app.selected.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                    app.selected = (app.selected + 1).min(last)
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    app.mode = Mode::Form(if app.selected < last {
+                        Form::starter(app.selected)
+                    } else {
+                        Form::new()
+                    })
+                }
+                KeyCode::Char('a') => app.mode = Mode::Form(Form::new()),
+                KeyCode::Char('u') | KeyCode::Char('U') => {
+                    // Undo can bring back a garden that was emptied.
+                    if let Some(s) = app.undo.pop() {
+                        app.message = Some(format!("Undone: {}.", s.what));
+                        app.redo.push(Snapshot {
+                            garden: std::mem::replace(&mut app.garden, s.garden),
+                            selected: app.selected,
+                            what: s.what,
+                        });
+                        app.selected = s.selected;
+                        store = true;
+                    }
+                }
+                _ => {}
+            }
+        }
         Mode::Normal => {
             app.message = None;
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
                 KeyCode::Char('?') => app.mode = Mode::Help,
+                KeyCode::Char('/') => app.mode = Mode::Find(String::new()),
+                KeyCode::Tab => app.selected = (app.selected + 1) % n,
+                KeyCode::BackTab => app.selected = (app.selected + n - 1) % n,
+                KeyCode::Home => app.selected = 0,
+                KeyCode::End => app.selected = n - 1,
+                // Typing a number sets the amount of a quantity habit.
+                KeyCode::Char(c @ '0'..='9') => {
+                    let h = &mut app.garden.habits[app.selected];
+                    let digit = c.to_digit(10).unwrap_or(0);
+                    if !h.is_quantity() {
+                        app.message = Some(format!(
+                            "Numbers set amounts for habits with a goal, like 8 glasses: e to give {} one.",
+                            h.name
+                        ));
+                    } else if let Some(m) = not_yet_planted(h, day) {
+                        app.message = Some(m);
+                    } else {
+                        let amount = match typing_number {
+                            Some((so_far, at)) if at.elapsed() < NUMBER_GAP => {
+                                so_far.saturating_mul(10).saturating_add(digit)
+                            }
+                            _ => digit,
+                        }
+                        .min(99_999);
+                        app.number = Some((amount, Instant::now()));
+                        let was_done = h.done_on(day);
+                        let had = h.amount_on(day);
+                        h.set_amount(day, amount, at);
+                        if amount > had {
+                            app.effects.push(Effect::new(&h.name, Kind::Water));
+                        }
+                        if h.done_on(day) && !was_done {
+                            app.effects.push(Effect::after(
+                                &h.name,
+                                Kind::Sparkle,
+                                StdDuration::from_millis(300),
+                            ));
+                        }
+                        let when = on_day(day, today);
+                        app.message = Some(format!("{}: {}{when}.", h.name, h.progress(day)));
+                        changed = true;
+                    }
+                }
                 KeyCode::Left | KeyCode::Char('h') => app.selected = app.selected.saturating_sub(1),
                 KeyCode::Right | KeyCode::Char('l') if n > 0 => {
                     app.selected = (app.selected + 1).min(n - 1)
@@ -247,30 +466,52 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                     app.back = 0;
                     app.message = Some(viewing(today, today));
                 }
-                KeyCode::Char(' ') | KeyCode::Enter if n > 0 => {
+                KeyCode::Char(' ') | KeyCode::Enter => {
                     let h = &mut app.garden.habits[app.selected];
                     if let Some(m) = not_yet_planted(h, day) {
                         app.message = Some(m);
                     } else {
                         let when = on_day(day, today);
-                        app.message = Some(if h.is_quantity() {
-                            let was_done = h.done_on(day);
+                        let was_done = h.done_on(day);
+                        let watered = if h.is_quantity() {
                             h.add_amount(day, 1, at);
-                            let full = if h.done_on(day) && !was_done {
-                                " Target reached!"
-                            } else {
-                                ""
-                            };
-                            format!("{}: {}{when}.{full}", h.name, h.progress(day))
-                        } else if h.toggle(day, at) {
-                            format!("Watered {}{when}.", h.name)
+                            true
                         } else {
-                            format!("Unwatered {}{when}.", h.name)
+                            h.toggle(day, at)
+                        };
+                        let now_done = h.done_on(day) && !was_done;
+                        let st = growth::status(h, today);
+                        let streak = if st.streak > 1 {
+                            format!(" · {} {} streak", st.streak, st.streak_unit)
+                        } else {
+                            String::new()
+                        };
+                        app.message = Some(match (h.is_quantity(), watered) {
+                            (true, _) if now_done => {
+                                format!(
+                                    "{}: {}{when}. Goal reached{streak}!",
+                                    h.name,
+                                    h.progress(day)
+                                )
+                            }
+                            (true, _) => format!("{}: {}{when}.", h.name, h.progress(day)),
+                            (false, true) => format!("Watered {}{when}{streak}.", h.name),
+                            (false, false) => format!("Unwatered {}{when}.", h.name),
                         });
+                        if watered {
+                            app.effects.push(Effect::new(&h.name, Kind::Water));
+                        }
+                        if now_done {
+                            app.effects.push(Effect::after(
+                                &h.name,
+                                Kind::Sparkle,
+                                StdDuration::from_millis(350),
+                            ));
+                        }
                         changed = true;
                     }
                 }
-                KeyCode::Char('-') | KeyCode::Backspace if n > 0 => {
+                KeyCode::Char('-') | KeyCode::Backspace => {
                     let h = &mut app.garden.habits[app.selected];
                     if h.amount_on(day) > 0 {
                         if h.is_quantity() {
@@ -305,13 +546,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                     let ago = (this - insights::review_monday(today, None)).num_weeks() as u32;
                     app.mode = Mode::Review { ago, scroll: 0 };
                 }
-                KeyCode::Char('a') => {
-                    app.editing = None;
-                    app.mode = Mode::AddName(String::new());
-                }
-                KeyCode::Char('e') if n > 0 => {
-                    app.editing = Some(app.selected);
-                    app.mode = Mode::AddName(app.garden.habits[app.selected].name.clone());
+                KeyCode::Char('a') => app.mode = Mode::Form(Form::new()),
+                KeyCode::Char('e') => {
+                    app.mode =
+                        Mode::Form(Form::edit(app.selected, &app.garden.habits[app.selected]))
                 }
                 KeyCode::Char('s') if n > 0 => {
                     let h = &mut app.garden.habits[app.selected];
@@ -407,12 +645,78 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
         }
         Mode::Help => app.mode = Mode::Normal,
         Mode::ConfirmDelete => {
-            if key.code == KeyCode::Char('y') {
-                let h = app.garden.habits.remove(app.selected);
-                app.message = Some(format!("Removed {} (u to undo).", h.name));
-                changed = true;
+            match key.code {
+                KeyCode::Char('y') => {
+                    let h = app.garden.habits.remove(app.selected);
+                    app.message = Some(format!("Removed {} (u to undo).", h.name));
+                    changed = true;
+                }
+                KeyCode::Char('A') | KeyCode::Char('a') => {
+                    let h = app.garden.habits.remove(app.selected);
+                    app.message = Some(format!(
+                        "Archived {} with its history (u to undo, or garden unarchive).",
+                        h.name
+                    ));
+                    app.garden.archived.push(h);
+                    changed = true;
+                }
+                _ => {}
             }
             app.mode = Mode::Normal;
+        }
+        Mode::Find(query) => match key.code {
+            KeyCode::Esc | KeyCode::Enter => app.mode = Mode::Normal,
+            KeyCode::Tab | KeyCode::Down => {
+                if let Some(i) = next_match(&app.garden.habits, query, app.selected + 1) {
+                    app.selected = i;
+                }
+            }
+            KeyCode::Backspace | KeyCode::Char(_) => {
+                match key.code {
+                    KeyCode::Char(c) => query.push(c),
+                    _ => {
+                        query.pop();
+                    }
+                }
+                if let Some(i) = first_match(&app.garden.habits, query) {
+                    app.selected = i;
+                }
+            }
+            _ => {}
+        },
+        Mode::Form(form) => {
+            let editing = form.editing;
+            match form.key(key, &app.garden) {
+                Outcome::Open => {}
+                Outcome::Cancel => app.mode = Mode::Normal,
+                Outcome::Save(p) => {
+                    match editing {
+                        Some(i) => {
+                            let h = &mut app.garden.habits[i];
+                            h.name = p.name;
+                            h.schedule = p.schedule;
+                            h.species = p.species;
+                            h.retarget(p.target, p.unit);
+                            app.message = Some(format!("Updated {}.", h.name));
+                            app.effects.push(Effect::new(&h.name, Kind::Sparkle));
+                            app.selected = i;
+                        }
+                        None => {
+                            let habit = Habit::new(&p.name, p.species, p.schedule, today)
+                                .with_target(p.target, p.unit);
+                            app.message = Some(format!(
+                                "Planted a {} for {}. Press space, or click it, to water it.",
+                                habit.species, habit.name
+                            ));
+                            app.effects.push(Effect::new(&habit.name, Kind::Sparkle));
+                            app.garden.habits.push(habit);
+                            app.selected = app.garden.habits.len() - 1;
+                        }
+                    }
+                    app.mode = Mode::Normal;
+                    changed = true;
+                }
+            }
         }
         Mode::Review { ago, scroll } => match key.code {
             KeyCode::Left | KeyCode::Char('h') => {
@@ -448,80 +752,27 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 app.mode = Mode::Normal;
             }
         },
-        Mode::AddName(input) => match edit_text(input, key.code) {
-            Edit::Typing => {}
-            Edit::Cancel => app.mode = Mode::Normal,
-            Edit::Submit(name) if name.is_empty() => app.mode = Mode::Normal,
-            Edit::Submit(name) => {
-                let editing = app.editing.map(|i| &app.garden.habits[i]);
-                let same = editing.is_some_and(|h| h.name.eq_ignore_ascii_case(&name));
-                if !same && app.garden.name_taken(&name) {
-                    app.message = Some(format!("There is already a habit called '{name}'."));
-                } else {
-                    app.message = None;
-                    app.mode = Mode::AddSchedule {
-                        name,
-                        input: editing.map(|h| h.schedule.to_string()).unwrap_or_default(),
-                    };
-                }
-            }
-        },
-        Mode::AddSchedule { name, input } => match edit_text(input, key.code) {
-            Edit::Typing => {}
-            Edit::Cancel => app.mode = Mode::Normal,
-            Edit::Submit(text) => {
-                let text = if text.is_empty() {
-                    "daily".into()
-                } else {
-                    text
-                };
-                match text.parse::<Schedule>() {
-                    Ok(schedule) => {
-                        let editing = app.editing.map(|i| &app.garden.habits[i]);
-                        app.message = None;
-                        app.mode = Mode::AddTarget {
-                            name: std::mem::take(name),
-                            schedule,
-                            input: editing.map(target_text).unwrap_or_default(),
-                        };
-                    }
-                    Err(e) => app.message = Some(e),
-                }
-            }
-        },
-        Mode::AddTarget {
-            name,
-            schedule,
-            input,
-        } => match edit_text(input, key.code) {
-            Edit::Typing => {}
-            Edit::Cancel => app.mode = Mode::Normal,
-            Edit::Submit(text) => match model::parse_target(&text) {
-                Ok((target, unit)) => {
-                    if let Some(i) = app.editing.take() {
-                        let h = &mut app.garden.habits[i];
-                        h.name = std::mem::take(name);
-                        h.schedule = schedule.clone();
-                        h.retarget(target, unit);
-                        app.message = Some(format!("Updated {}.", h.name));
-                        app.selected = i;
-                    } else {
-                        let habit =
-                            Habit::new(name, Species::for_name(name), schedule.clone(), today)
-                                .with_target(target, unit);
-                        app.message =
-                            Some(format!("Planted a {} for {}.", habit.species, habit.name));
-                        app.garden.habits.push(habit);
-                        app.selected = app.garden.habits.len() - 1;
-                    }
-                    app.mode = Mode::Normal;
-                    changed = true;
-                }
-                Err(e) => app.message = Some(e),
-            },
-        },
     }
-    app.selected = app.selected.min(app.garden.habits.len().saturating_sub(1));
+    app.selected = match app.garden.habits.len() {
+        // The starter list, plus "something else".
+        0 => app.selected.min(STARTERS.len()),
+        len => app.selected.min(len - 1),
+    };
+    // Everything done for today: a moment to celebrate.
+    if changed
+        && day == today
+        && !all_done_before
+        && creatures::visitors(&app.garden, today).butterfly
+    {
+        app.message = Some("Everything's watered today! A butterfly came to visit.".into());
+        for h in &app.garden.habits {
+            app.effects.push(Effect::after(
+                &h.name,
+                Kind::Sparkle,
+                StdDuration::from_millis(400),
+            ));
+        }
+    }
     if changed {
         app.redo.clear();
         app.undo.push(Snapshot {
@@ -560,15 +811,6 @@ fn toggle_pause(h: &mut Habit, today: NaiveDate) -> String {
     }
 }
 
-/// The target as the edit form shows it: "8 glasses", or empty for yes/no.
-fn target_text(h: &Habit) -> String {
-    match (&h.unit, h.is_quantity()) {
-        (Some(u), _) => format!("{} {u}", h.target),
-        (None, true) => h.target.to_string(),
-        _ => String::new(),
-    }
-}
-
 /// A refusal when `day` is before the habit was planted.
 fn not_yet_planted(h: &Habit, day: NaiveDate) -> Option<String> {
     (day < h.created).then(|| {
@@ -578,6 +820,27 @@ fn not_yet_planted(h: &Habit, day: NaiveDate) -> Option<String> {
             h.created.format("%a %-d %b")
         )
     })
+}
+
+/// The first habit whose name starts with `query`, or else contains it.
+fn first_match(habits: &[Habit], query: &str) -> Option<usize> {
+    let q = query.to_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    habits
+        .iter()
+        .position(|h| h.name.to_lowercase().starts_with(&q))
+        .or_else(|| next_match(habits, query, 0))
+}
+
+/// The next habit from `from` on, wrapping around, whose name contains `query`.
+fn next_match(habits: &[Habit], query: &str, from: usize) -> Option<usize> {
+    let q = query.to_lowercase();
+    let n = habits.len();
+    (0..n)
+        .map(|k| (from + k) % n)
+        .find(|&i| !q.is_empty() && habits[i].name.to_lowercase().contains(&q))
 }
 
 /// " on Fri 4 Dec" for a past day, nothing for today.
@@ -610,24 +873,171 @@ fn draw(f: &mut Frame, app: &mut App) {
         Constraint::Length(6),
         Constraint::Min(CELL_H),
         Constraint::Length(8),
-        Constraint::Length(1),
+        Constraint::Length(2),
     ])
     .areas(f.area());
+    let mut hits = std::mem::take(&mut app.hits);
+    hits.clear();
     draw_sky(f, sky, &app.garden, today);
-    draw_garden(f, garden, app, today);
-    draw_details(f, details, app, today);
-    draw_footer(f, footer, app);
-    if let Mode::Journal { scroll } = app.mode {
-        let area = garden.union(details).inner(Margin::new(4, 1));
-        draw_journal(f, area, app, today, scroll);
+    draw_garden(f, garden, app, today, &mut hits);
+    draw_details(f, details, app, today, &mut hits);
+    // A window on top takes the clicks from what is under it.
+    let screen = f.area();
+    match &app.mode {
+        Mode::Journal { scroll } => {
+            hits.clear();
+            let area = garden.union(details).inner(Margin::new(4, 1));
+            draw_journal(f, area, app, today, *scroll);
+        }
+        Mode::Review { ago, scroll } => {
+            hits.clear();
+            draw_review(f, sky.union(details), app, today, *ago, *scroll);
+        }
+        Mode::Help => {
+            hits.clear();
+            draw_help(f, screen);
+        }
+        Mode::Form(form) => {
+            hits.clear();
+            form::draw(f, screen, form, today, app.plant_style, &mut hits);
+        }
+        Mode::ConfirmDelete => {
+            hits.clear();
+            if let Some(h) = app.garden.habits.get(app.selected) {
+                draw_confirm(f, screen, h, &mut hits);
+            }
+        }
+        _ => {}
     }
-    if let Mode::Review { ago, scroll } = app.mode {
-        let area = sky.union(details);
-        draw_review(f, area, app, today, ago, scroll);
+    draw_footer(f, footer, app, &mut hits);
+    app.hits = hits;
+}
+
+/// Asks before deleting, and offers archiving instead.
+fn draw_confirm(f: &mut Frame, screen: Rect, h: &Habit, hits: &mut Vec<(Rect, Hit)>) {
+    let days = h.done_days().count();
+    let width = 58.min(screen.width);
+    let height = 8.min(screen.height);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::LightRed))
+        .title(" delete ");
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    let text = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::raw(" Delete "),
+            Span::styled(
+                h.name.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                " and its {days} day{} of history?",
+                if days == 1 { "" } else { "s" }
+            )),
+        ]),
+        Line::styled(
+            " Archiving puts it away and keeps the history.",
+            Style::default().fg(Color::Gray),
+        ),
+    ];
+    f.render_widget(Paragraph::new(text), inner);
+    if inner.height < 5 {
+        return;
     }
-    if let Mode::Help = app.mode {
-        draw_help(f, f.area());
+    let y = inner.y + 4;
+    let mut x = inner.x + 1;
+    for (label, code, style) in [
+        (
+            " y  delete ",
+            KeyCode::Char('y'),
+            Style::default().fg(Color::Black).bg(Color::LightRed),
+        ),
+        (
+            " A  archive ",
+            KeyCode::Char('A'),
+            Style::default().fg(Color::Black).bg(Color::Yellow),
+        ),
+        (
+            " n  keep it ",
+            KeyCode::Char('n'),
+            Style::default().fg(Color::Black).bg(Color::Gray),
+        ),
+    ] {
+        let w = label.chars().count() as u16;
+        if x + w > inner.right() {
+            break;
+        }
+        let r = Rect::new(x, y, w, 1);
+        f.render_widget(Paragraph::new(label).style(style), r);
+        hits.push((r, Hit::Key(code)));
+        x += w + 2;
     }
+}
+
+/// A plant grown to bloom, for the form's preview.
+fn draw_preview(f: &mut Frame, area: Rect, habit: &Habit, style: PlantStyle) {
+    if area.width < 4 || area.height < 3 {
+        return;
+    }
+    let st = growth::Status {
+        streak: 0,
+        streak_unit: "d",
+        missed: 0,
+        health: Health::Thriving,
+        stage: growth::Stage::Blooming,
+    };
+    let stem = Style::default().fg(health_color(st.health));
+    let bloom = Style::default().fg(bloom_color(habit.species));
+    let seed = creatures::name_seed(&habit.name);
+    let [plant, soil, label] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    match style {
+        PlantStyle::LSystem => draw_lsystem(f, plant, habit, &st, seed, (stem, bloom, stem)),
+        PlantStyle::Ascii => {
+            let rows: Vec<Line> = art::plant(habit.species, st.stage)
+                .iter()
+                .map(|row| {
+                    Line::from(
+                        row.chars()
+                            .map(|ch| {
+                                let s = if "@O*o".contains(ch) { bloom } else { stem };
+                                Span::styled(ch.to_string(), s)
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .centered()
+                })
+                .collect();
+            let pad = plant.height.saturating_sub(rows.len() as u16);
+            let at = Rect::new(plant.x, plant.y + pad, plant.width, plant.height - pad);
+            f.render_widget(Paragraph::new(rows), at);
+        }
+    }
+    f.render_widget(
+        Paragraph::new("~".repeat(soil.width as usize))
+            .style(Style::default().fg(Color::Rgb(150, 110, 70))),
+        soil,
+    );
+    f.render_widget(
+        Paragraph::new(
+            Line::styled("in full bloom", Style::default().fg(Color::DarkGray)).centered(),
+        ),
+        label,
+    );
 }
 
 /// Every key, grouped.
@@ -637,6 +1047,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("space / enter", "water (+1 for an amount)"),
             ("- / backspace", "unwater (-1)"),
+            ("0-9", "type an amount, e.g. 12"),
             ("n", "note on the day"),
             ("[  ]", "previous / next day"),
             ("t", "back to today"),
@@ -647,6 +1058,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         "the garden",
         &[
             ("arrows / hjkl", "choose a plant"),
+            ("tab", "next plant"),
+            ("/", "find a plant by name"),
             ("a", "plant a new habit"),
             ("e", "edit name, schedule, target"),
             ("s", "change species"),
@@ -667,29 +1080,49 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("q / esc", "quit"),
         ],
     ),
+    (
+        "mouse",
+        &[
+            ("click", "select; click again to water"),
+            ("right-click", "unwater"),
+            ("wheel", "move between plants"),
+            ("click a day", "in the 4-week strip: tend it"),
+            ("click a key", "at the bottom: do it"),
+        ],
+    ),
 ];
 
 fn draw_help(f: &mut Frame, screen: Rect) {
-    let mut lines = Vec::new();
-    for (i, (group, keys)) in HELP.iter().enumerate() {
-        if i > 0 {
-            lines.push(Line::raw(""));
+    // Two columns when there's room, one otherwise.
+    let two = screen.width >= 100;
+    let split = if two { 2 } else { HELP.len() };
+    type Groups = [(&'static str, &'static [(&'static str, &'static str)])];
+    let column = |groups: &'static Groups| -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        for (i, (group, keys)) in groups.iter().enumerate() {
+            if i > 0 {
+                lines.push(Line::raw(""));
+            }
+            lines.push(Line::styled(
+                *group,
+                Style::default()
+                    .fg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            for (k, what) in keys.iter() {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {k:<15}"), Style::default().fg(Color::Yellow)),
+                    Span::raw(*what),
+                ]));
+            }
         }
-        lines.push(Line::styled(
-            *group,
-            Style::default()
-                .fg(Color::LightGreen)
-                .add_modifier(Modifier::BOLD),
-        ));
-        for (k, what) in keys.iter() {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {k:<15}"), Style::default().fg(Color::Yellow)),
-                Span::raw(*what),
-            ]));
-        }
-    }
-    let height = (lines.len() as u16 + 2).min(screen.height);
-    let width = 50.min(screen.width);
+        lines
+    };
+    let left = column(&HELP[..split]);
+    let right = column(&HELP[split..]);
+    let col_w = 48;
+    let height = (left.len().max(right.len()) as u16 + 2).min(screen.height);
+    let width = (if two { col_w * 2 + 2 } else { col_w + 2 }).min(screen.width);
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
         screen.y + (screen.height - height) / 2,
@@ -699,10 +1132,17 @@ fn draw_help(f: &mut Frame, screen: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" keys · any key to close ")
+        .title(" keys · any key or click to close ")
         .padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = block.inner(area);
     f.render_widget(Clear, area);
-    f.render_widget(Paragraph::new(lines).block(block), area);
+    f.render_widget(block, area);
+    let [l, r] =
+        Layout::horizontal([Constraint::Length(col_w - 1), Constraint::Min(0)]).areas(inner);
+    f.render_widget(Paragraph::new(left), if two { l } else { inner });
+    if two {
+        f.render_widget(Paragraph::new(right), r);
+    }
 }
 
 fn tone_style(t: Tone) -> Style {
@@ -997,7 +1437,13 @@ fn bloom_color(s: Species) -> Color {
     }
 }
 
-fn draw_garden(f: &mut Frame, area: Rect, app: &mut App, today: NaiveDate) {
+fn draw_garden(
+    f: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    today: NaiveDate,
+    hits: &mut Vec<(Rect, Hit)>,
+) {
     let visitors = creatures::visitors(&app.garden, today);
     let day = app.day(today);
     let mut title = String::from(" garden ");
@@ -1021,14 +1467,7 @@ fn draw_garden(f: &mut Frame, area: Rect, app: &mut App, today: NaiveDate) {
     f.render_widget(block, area);
 
     if app.garden.habits.is_empty() {
-        let msg = Paragraph::new(vec![
-            Line::from(""),
-            Line::from("  Bare soil. Press  a  to plant your first habit."),
-            Line::from(""),
-            Line::from("  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~")
-                .style(Style::default().fg(Color::Rgb(120, 80, 40))),
-        ]);
-        f.render_widget(msg, inner);
+        draw_starters(f, inner, app.selected, hits);
         return;
     }
 
@@ -1059,14 +1498,107 @@ fn draw_garden(f: &mut Frame, area: Rect, app: &mut App, today: NaiveDate) {
             CELL_W.min(inner.right() - x),
             CELL_H.min(inner.bottom() - y),
         );
+        let now = Instant::now();
+        let playing: Vec<(Kind, f32)> = app
+            .effects
+            .iter()
+            .filter(|e| e.habit == habit.name)
+            .filter_map(|e| Some((e.kind, e.progress(now)?)))
+            .collect();
         let scene = Scene {
             tick,
             visitors,
             butterfly: butterfly_on == Some(i),
             style: app.plant_style,
+            flash: playing.first().map(|(k, _)| match k {
+                Kind::Water => Color::LightCyan,
+                Kind::Sparkle => Color::Yellow,
+            }),
+            dim: matches!(&app.mode, Mode::Find(q) if !q.is_empty()
+                && !habit.name.to_lowercase().contains(&q.to_lowercase())),
         };
         draw_plant(f, cell, habit, i == app.selected, (today, day), scene);
+        hits.push((cell, Hit::Plant(i)));
+        // Effects play over the air and plant rows.
+        let fx = Rect::new(
+            cell.x + 1,
+            cell.y + 1,
+            cell.width.saturating_sub(2),
+            (1 + PLANT_ROWS).min(cell.height.saturating_sub(2)),
+        );
+        let seed = creatures::name_seed(&habit.name);
+        for (kind, t) in playing {
+            effects::paint(f.buffer_mut(), fx, kind, t, seed);
+        }
     }
+}
+
+/// An empty garden: habits to start with, picked with arrows or a click.
+fn draw_starters(f: &mut Frame, area: Rect, selected: usize, hits: &mut Vec<(Rect, Hit)>) {
+    let soil = Style::default().fg(Color::Rgb(120, 80, 40));
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                "  Bare soil. ",
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("What would you like to grow? Each habit becomes a plant that grows"),
+        ]),
+        Line::from("  while you keep it up. Pick one to start, or plant your own."),
+        Line::from(""),
+    ];
+    let top = area.y + lines.len() as u16;
+    let mut rows: Vec<(String, String, String)> = STARTERS
+        .iter()
+        .map(|(n, s, g)| (n.to_string(), s.to_string(), g.to_string()))
+        .collect();
+    rows.push(("Something else…".into(), String::new(), String::new()));
+    for (i, (name, schedule, goal)) in rows.iter().enumerate() {
+        let on = i == selected;
+        let species = if i < STARTERS.len() {
+            Species::for_name(name).to_string()
+        } else {
+            String::new()
+        };
+        let style = if on {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let goal = if goal.is_empty() && i < STARTERS.len() {
+            "done or not".to_string()
+        } else {
+            goal.clone()
+        };
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(format!(" {} {name:<16}", if on { "▸" } else { " " }), style),
+            Span::styled(
+                format!(" {schedule:<10} {goal:<12} {species:<10}"),
+                if on {
+                    style
+                } else {
+                    Style::default().fg(Color::Gray)
+                },
+            ),
+        ]));
+        let y = top + i as u16;
+        if y < area.bottom() {
+            hits.push((Rect::new(area.x, y, area.width.min(64), 1), Hit::Starter(i)));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::styled(
+        "  ↑↓ choose · enter or click to plant · you can change everything after",
+        Style::default().fg(Color::DarkGray),
+    ));
+    lines.push(Line::from(""));
+    lines.push(Line::styled("  ~".repeat(area.width as usize / 3), soil));
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 /// What is going on around a plant this frame.
@@ -1076,6 +1608,10 @@ struct Scene {
     visitors: Visitors,
     butterfly: bool,
     style: PlantStyle,
+    /// Border colour while an effect plays.
+    flash: Option<Color>,
+    /// Faded: it doesn't match what is being searched for.
+    dim: bool,
 }
 
 fn draw_plant(
@@ -1087,7 +1623,9 @@ fn draw_plant(
     scene: Scene,
 ) {
     let st = growth::status(habit, today);
-    let border = if selected {
+    let border = if let Some(c) = scene.flash {
+        Style::default().fg(c).add_modifier(Modifier::BOLD)
+    } else if selected {
         Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD)
@@ -1105,8 +1643,14 @@ fn draw_plant(
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let stem = Style::default().fg(health_color(st.health));
+    let faded = Style::default().fg(Color::DarkGray);
+    let stem = if scene.dim {
+        faded
+    } else {
+        Style::default().fg(health_color(st.health))
+    };
     let bloom = match st.health {
+        _ if scene.dim => faded,
         Health::Thriving | Health::Healthy | Health::Thirsty => {
             Style::default().fg(bloom_color(habit.species))
         }
@@ -1162,7 +1706,9 @@ fn draw_plant(
     ]));
 
     let name: String = habit.name.chars().take(inner.width as usize).collect();
-    let name_style = if done {
+    let name_style = if scene.dim {
+        faded
+    } else if done {
         Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD)
@@ -1342,7 +1888,13 @@ fn air_row(st: &growth::Status, width: usize, seed: u64, scene: Scene) -> Line<'
 
 // ---------- details for the selected plant
 
-fn draw_details(f: &mut Frame, area: Rect, app: &App, today: NaiveDate) {
+fn draw_details(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    today: NaiveDate,
+    hits: &mut Vec<(Rect, Hit)>,
+) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1391,14 +1943,18 @@ fn draw_details(f: &mut Frame, area: Rect, app: &App, today: NaiveDate) {
     ];
     // Last four weeks, oldest first: ● done, ◐ partly done, · missed or rest.
     let days = 28;
-    let mut strip = vec![Span::raw(if app.back < days {
+    let label = if app.back < days {
         "last 4 weeks "
     } else {
         "4 weeks      "
-    })];
+    };
+    let mut strip = vec![Span::raw(label)];
+    // Each day of the strip can be clicked to tend it.
+    let strip_y = area.y + 1 + 2;
+    let strip_x = area.x + 1 + label.len() as u16;
     // Slide the window back so the day being tended stays in it.
     let newest = (app.back - (days - 1)).max(0);
-    for back in (newest..newest + days).rev() {
+    for (x, back) in (strip_x..).zip((newest..newest + days).rev()) {
         let d = today - Duration::days(back);
         let (c, s) = if d < h.created {
             (" ", Style::default())
@@ -1421,6 +1977,9 @@ fn draw_details(f: &mut Frame, area: Rect, app: &App, today: NaiveDate) {
             s
         };
         strip.push(Span::styled(c, s));
+        if x < area.right().saturating_sub(1) && strip_y < area.bottom().saturating_sub(1) {
+            hits.push((Rect::new(x, strip_y, 1, 1), Hit::Day(back)));
+        }
     }
     lines.push(Line::from(strip));
 
@@ -1505,82 +2064,348 @@ fn draw_details(f: &mut Frame, area: Rect, app: &App, today: NaiveDate) {
     }
 }
 
-fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
-    let accent = Style::default().fg(Color::Black).bg(Color::Green);
-    let line = match &app.mode {
-        Mode::AddName(input) => Line::from(vec![
-            Span::styled(
-                if app.editing.is_some() {
-                    " edit habit "
-                } else {
-                    " new habit "
-                },
-                accent,
-            ),
-            Span::raw(format!(" name: {input}█   (enter: next, esc: cancel)")),
-        ]),
-        Mode::AddSchedule { input, .. } => Line::from(vec![
-            Span::styled(" schedule ", accent),
-            Span::raw(format!(
-                " {input}█   daily · weekdays · mon,wed,fri · 3/week  [daily]"
-            )),
-        ]),
-        Mode::AddTarget { input, .. } => Line::from(vec![
-            Span::styled(" target ", accent),
-            Span::raw(format!(
-                " {input}█   a daily amount like '8 glasses', or enter for yes/no"
-            )),
-        ]),
-        Mode::Note(input) => Line::from(vec![
-            Span::styled(" note ", accent),
-            Span::raw(format!(" {input}█   (enter: save, esc: cancel)")),
-        ]),
-        Mode::Journal { .. } | Mode::Review { .. } | Mode::Help => Line::raw(""),
-        Mode::ConfirmDelete => Line::from(vec![
-            Span::styled(" delete ", Style::default().fg(Color::Black).bg(Color::Red)),
-            Span::raw(format!(
-                " remove '{}'? y to confirm",
-                app.garden
-                    .habits
-                    .get(app.selected)
-                    .map(|h| h.name.as_str())
-                    .unwrap_or("")
-            )),
-        ]),
+/// Tips shown under the garden when there's no message, one at a time.
+const TIPS: &[&str] = &[
+    "Click a plant to select it, and click it again to water it.",
+    "Right-click a plant to unwater it.",
+    "Click a day in the 4-week strip to go back and tend it.",
+    "Press / and type to find a plant by name.",
+    "For a habit with a goal, type a number to set the amount: 1 2 makes 12.",
+    "u undoes anything, even a delete. U redoes it.",
+    "z pauses a habit while you're away: no streak is lost.",
+    "Press e to change a habit's name, schedule, goal or plant.",
+    "Press r on a Sunday for your weekly review.",
+    "Press v to read back your notes.",
+];
+
+/// The keys that make sense right now: (key, what it does, the key it
+/// presses when clicked).
+fn chips(app: &App, today: NaiveDate) -> Vec<(&'static str, String, Option<KeyCode>)> {
+    let key = |k: &'static str, what: &str, code: Option<KeyCode>| (k, what.to_string(), code);
+    let ch = |c: char| Some(KeyCode::Char(c));
+    match &app.mode {
+        Mode::Normal if app.garden.habits.is_empty() => vec![
+            key("↑↓", "choose", None),
+            key("enter", "plant", Some(KeyCode::Enter)),
+            key("a", "your own", ch('a')),
+            key("?", "help", ch('?')),
+            key("q", "quit", ch('q')),
+        ],
         Mode::Normal => {
-            let mut spans = Vec::new();
-            if today().weekday() == chrono::Weekday::Sun {
-                spans.push(Span::styled(
-                    " It's Sunday: press r for your weekly review ·",
-                    Style::default().fg(Color::LightGreen),
-                ));
+            let day = app.day(today);
+            let mut v = Vec::new();
+            if let Some(h) = app.garden.habits.get(app.selected) {
+                if h.is_quantity() {
+                    v.push(key("space", "+1", ch(' ')));
+                    v.push(key("-", "−1", ch('-')));
+                    v.push(key("0-9", "amount", None));
+                } else if h.done_on(day) {
+                    v.push(key("space", "unwater", ch(' ')));
+                } else {
+                    v.push(key("space", "water", ch(' ')));
+                }
             }
+            v.push(key("n", "note", ch('n')));
+            v.push(key("[", "day before", ch('[')));
             if app.back > 0 {
-                spans.push(Span::styled(
-                    format!(" {} ·", app.day(today()).format("%a %-d %b")),
-                    Style::default().fg(Color::Black).bg(Color::Yellow),
-                ));
-                spans.push(Span::raw(" t today ·"));
+                v.push(key("]", "day after", ch(']')));
+                v.push(key("t", "today", ch('t')));
             }
-            spans.push(Span::raw(
-                " space water · - unwater · [ ] day · e edit · z pause · u undo · ? help · q quit",
-            ));
-            Line::from(spans).style(Style::default().fg(Color::Gray))
+            v.push(key("a", "add", ch('a')));
+            v.push(key("e", "edit", ch('e')));
+            v.push(key("/", "find", ch('/')));
+            v.push(key("u", "undo", ch('u')));
+            v.push(key("?", "all keys", ch('?')));
+            v.push(key("q", "quit", ch('q')));
+            v
         }
+        Mode::Form(_) => vec![
+            key("tab", "next field", Some(KeyCode::Tab)),
+            key("←→", "choose", None),
+            key("enter", "save", Some(KeyCode::Enter)),
+            key("esc", "cancel", Some(KeyCode::Esc)),
+        ],
+        Mode::Journal { .. } => vec![
+            key("↑↓", "scroll", None),
+            key("esc", "close", Some(KeyCode::Esc)),
+        ],
+        Mode::Review { .. } => vec![
+            key("←", "week before", Some(KeyCode::Left)),
+            key("→", "week after", Some(KeyCode::Right)),
+            key("↑↓", "scroll", None),
+            key("esc", "close", Some(KeyCode::Esc)),
+        ],
+        Mode::Help => vec![key("esc", "close", Some(KeyCode::Esc))],
+        Mode::ConfirmDelete => vec![
+            key("y", "delete", ch('y')),
+            key("A", "archive", ch('A')),
+            key("n", "keep", ch('n')),
+        ],
+        Mode::Note(_) | Mode::Find(_) => vec![],
+    }
+}
+
+fn draw_footer(f: &mut Frame, area: Rect, app: &App, hits: &mut Vec<(Rect, Hit)>) {
+    let [top, bottom] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    let today = today();
+
+    // The message of the moment, or a tip.
+    let line = match &app.message {
+        Some(m) => Line::from(vec![
+            Span::styled(" ● ", Style::default().fg(Color::LightGreen)),
+            Span::styled(m.clone(), Style::default().fg(Color::LightGreen)),
+        ]),
+        None if today.weekday() == chrono::Weekday::Sun && matches!(app.mode, Mode::Normal) => {
+            Line::styled(
+                " It's Sunday: press r for your weekly review.",
+                Style::default().fg(Color::LightGreen),
+            )
+        }
+        None if app.back > 0 && matches!(app.mode, Mode::Normal) => Line::from(vec![
+            Span::styled(
+                format!(" tending {} ", app.day(today).format("%a %-d %b")),
+                Style::default().fg(Color::Black).bg(Color::Yellow),
+            ),
+            Span::styled(
+                "  watering and notes go to this day · t for today",
+                Style::default().fg(Color::Yellow),
+            ),
+        ]),
+        None if matches!(app.mode, Mode::Normal) && !app.garden.habits.is_empty() => {
+            let tip = TIPS[(app.started.elapsed().as_secs() / 12) as usize % TIPS.len()];
+            Line::styled(format!(" tip: {tip}"), Style::default().fg(Color::DarkGray))
+        }
+        None => Line::raw(""),
     };
-    let line = match (&app.message, &app.mode) {
-        (Some(m), Mode::Normal) => {
-            Line::styled(format!(" {m}"), Style::default().fg(Color::LightGreen))
-        }
-        (Some(m), _) => {
-            let mut l = line;
-            l.push_span(Span::styled(
-                format!("  {m}"),
-                Style::default().fg(Color::LightRed),
-            ));
-            l
-        }
-        _ => line,
+    f.render_widget(Paragraph::new(line), top);
+
+    // Text being typed, or the keys as buttons.
+    let accent = Style::default().fg(Color::Black).bg(Color::Green);
+    let input = |label: &str, text: &str, help: String| {
+        Line::from(vec![
+            Span::styled(format!(" {label} "), accent),
+            Span::raw(format!(" {text}█   ")),
+            Span::styled(help, Style::default().fg(Color::DarkGray)),
+        ])
     };
-    f.render_widget(Paragraph::new(line), area);
+    match &app.mode {
+        Mode::Note(text) => {
+            let day = app.day(today);
+            let whose = app
+                .garden
+                .habits
+                .get(app.selected)
+                .map(|h| format!("for {}{}", h.name, on_day(day, today)))
+                .unwrap_or_default();
+            let line = input("note", text, format!("{whose} · enter: save · esc: cancel"));
+            f.render_widget(Paragraph::new(line), bottom);
+            return;
+        }
+        Mode::Find(query) => {
+            let found = app
+                .garden
+                .habits
+                .iter()
+                .filter(|h| {
+                    !query.is_empty() && h.name.to_lowercase().contains(&query.to_lowercase())
+                })
+                .count();
+            let help = match (query.is_empty(), found) {
+                (true, _) => "type part of a name".to_string(),
+                (false, 0) => "no plant has that in its name".to_string(),
+                (false, 1) => "1 match · enter: done".to_string(),
+                (false, n) => format!("{n} matches · tab: next · enter: done"),
+            };
+            f.render_widget(Paragraph::new(input("find", query, help)), bottom);
+            return;
+        }
+        _ => {}
+    }
+
+    let mut items = chips(app, today);
+    let width = |items: &[(&str, String, Option<KeyCode>)]| -> usize {
+        items
+            .iter()
+            .map(|(k, w, _)| k.chars().count() + w.chars().count() + 5)
+            .sum::<usize>()
+            + 1
+    };
+    // Drop from the middle, keeping help and quit, until the row fits.
+    while items.len() > 3 && width(&items) > bottom.width as usize {
+        items.remove(items.len() - 3);
+    }
+    let key_style = Style::default().fg(Color::Black).bg(Color::Gray);
+    let mut spans = vec![Span::raw(" ")];
+    let mut x = bottom.x + 1;
+    for (k, what, code) in items {
+        let k_w = k.chars().count() as u16 + 2;
+        let w = k_w + what.chars().count() as u16 + 3;
+        spans.push(Span::styled(format!(" {k} "), key_style));
+        spans.push(Span::styled(
+            format!(" {what}  "),
+            Style::default().fg(Color::Gray),
+        ));
+        if let Some(code) = code
+            && x + w <= bottom.right()
+        {
+            hits.push((Rect::new(x, bottom.y, w - 2, 1), Hit::Key(code)));
+        }
+        x += w;
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), bottom);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn garden() -> Garden {
+        let day = today() - Duration::days(40);
+        let mut read = Habit::new("Read", Species::Tree, Schedule::Daily, day);
+        let mut water = Habit::new("Drink water", Species::Fern, Schedule::Daily, day)
+            .with_target(8, Some("glasses".into()));
+        for k in 0..40 {
+            let d = day + Duration::days(k);
+            if k % 3 != 0 {
+                read.set_amount(d, 1, None);
+            }
+            water.set_amount(d, (k % 9) as u32, None);
+        }
+        let gym = Habit::new("Gym", Species::Cactus, "3/week".parse().unwrap(), day);
+        Garden::of(vec![read, water, gym])
+    }
+
+    fn render(app: &mut App, w: u16, h: u16) {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+    }
+
+    fn key(app: &mut App, code: KeyCode) {
+        // Keys may save: keep that away from the real garden file.
+        let file = std::env::temp_dir().join("gardenly-ui-test.json");
+        // SAFETY: tests in this module only read GARDEN_FILE.
+        unsafe { std::env::set_var("GARDEN_FILE", &file) };
+        handle_key(app, KeyEvent::from(code)).unwrap();
+    }
+
+    /// Every screen, at sizes from tiny to large, draws without panicking.
+    #[test]
+    fn every_screen_draws_at_any_size() {
+        let sizes = [(20, 8), (40, 15), (80, 24), (120, 40), (200, 60)];
+        let modes: Vec<fn() -> Mode> = vec![
+            || Mode::Normal,
+            || Mode::Form(Form::new()),
+            || Mode::Find("re".into()),
+            || Mode::Note("hello".into()),
+            || Mode::Journal { scroll: 3 },
+            || Mode::Review { ago: 1, scroll: 0 },
+            || Mode::ConfirmDelete,
+            || Mode::Help,
+        ];
+        for g in [garden(), Garden::default()] {
+            for make in &modes {
+                for &(w, h) in &sizes {
+                    let mut app = App::new(g.clone());
+                    app.mode = make();
+                    app.back = 3;
+                    app.effects.push(Effect::new("Read", Kind::Water));
+                    app.effects.push(Effect::new("Read", Kind::Sparkle));
+                    render(&mut app, w, h);
+                    app.plant_style = PlantStyle::Ascii;
+                    render(&mut app, w, h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clicks_select_then_water_and_buttons_press_keys() {
+        let mut app = App::new(garden());
+        render(&mut app, 120, 40);
+        let plant = |app: &App, i: usize| {
+            app.hits
+                .iter()
+                .find(|(_, h)| *h == Hit::Plant(i))
+                .map(|(r, _)| (r.x + 2, r.y + 2))
+                .unwrap()
+        };
+        let click = |app: &mut App, (column, row): (u16, u16)| {
+            let file = std::env::temp_dir().join("gardenly-ui-test.json");
+            unsafe { std::env::set_var("GARDEN_FILE", &file) };
+            handle_mouse(
+                app,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+            )
+            .unwrap();
+        };
+        let gym = plant(&app, 2);
+        click(&mut app, gym);
+        assert_eq!(app.selected, 2);
+        assert!(!app.garden.habits[2].done_on(today()));
+        click(&mut app, gym);
+        assert!(app.garden.habits[2].done_on(today()));
+        assert!(!app.effects.is_empty());
+
+        // The "?" button in the footer opens help; a click outside closes it.
+        render(&mut app, 120, 40);
+        let help = app
+            .hits
+            .iter()
+            .find(|(_, h)| *h == Hit::Key(KeyCode::Char('?')))
+            .map(|(r, _)| (r.x, r.y))
+            .unwrap();
+        click(&mut app, help);
+        assert!(matches!(app.mode, Mode::Help));
+        render(&mut app, 120, 40);
+        click(&mut app, (0, 0));
+        assert!(matches!(app.mode, Mode::Normal));
+
+        // Clicking a day in the strip tends that day.
+        render(&mut app, 120, 40);
+        let (r, _) = *app.hits.iter().find(|(_, h)| *h == Hit::Day(5)).unwrap();
+        click(&mut app, (r.x, r.y));
+        assert_eq!(app.back, 5);
+    }
+
+    #[test]
+    fn starters_typing_numbers_finding_and_undo() {
+        let mut app = App::new(Garden::default());
+        // Down twice to "Exercise", enter opens the filled-in form, enter plants.
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.mode, Mode::Form(f) if f.name == "Exercise"));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.garden.habits[0].name, "Exercise");
+        assert_eq!(app.garden.habits[0].schedule.to_string(), "3/week");
+
+        // Typed digits make one number for a quantity habit.
+        let mut app = App::new(garden());
+        app.selected = 1;
+        key(&mut app, KeyCode::Char('1'));
+        key(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.garden.habits[1].amount_on(today()), 12);
+        key(&mut app, KeyCode::Char('u'));
+        key(&mut app, KeyCode::Char('u'));
+        assert_eq!(app.garden.habits[1].amount_on(today()), 0);
+
+        // Find jumps to the first match and tab to the next.
+        key(&mut app, KeyCode::Char('/'));
+        for c in "r".chars() {
+            key(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(app.selected, 0); // Read starts with r
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.selected, 1); // Drink water contains r
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+    }
 }

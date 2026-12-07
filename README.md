@@ -46,13 +46,25 @@ step with the installed `garden`.
 
 ## Use
 
-Run `garden` with no arguments to open the garden.
+Run `garden` with no arguments to open the garden. The first time, it offers a
+few habits to start with: pick one with the arrows or a click, adjust it if you
+like, and press enter.
+
+The bottom of the screen always shows the keys that make sense right now, as
+buttons you can click, with a tip or the latest message above them. Press `?`
+for every key.
+
+**With the mouse:** click a plant to select it and click it again to water it;
+right-click to unwater; scroll to move between plants; click a day in the
+four-week strip to go back and tend it.
 
 | Key            | Action                              |
 | -------------- | ----------------------------------- |
-| `←↑↓→` / `hjkl`| Move between plants                 |
+| `←↑↓→` / `hjkl`| Move between plants (`tab` for the next one) |
 | `space`/`enter`| Water: mark done, or +1 for a quantity habit |
 | `-`            | Unwater: unmark, or −1 for a quantity habit |
+| `0`–`9`        | Set a quantity habit's amount: type `1` `2` for 12 |
+| `/`            | Find a plant by typing part of its name |
 | `n`            | Write a journal note for the day    |
 | `[` / `]`      | Tend the previous / next day (catch up on a day you forgot) |
 | `t`            | Back to today                       |
@@ -60,13 +72,13 @@ Run `garden` with no arguments to open the garden.
 | `v`            | View the plant's journal            |
 | `r`            | Weekly review (`←→` changes week)   |
 | `a`            | Plant a new habit                   |
-| `e`            | Edit the habit's name, schedule and target |
+| `e`            | Edit the habit's name, schedule, goal and plant |
 | `s`            | Cycle the plant's species           |
 | `<` / `>`      | Move the plant left / right         |
 | `z` / `Z`      | Pause or resume this habit / the whole garden |
 | `A`            | Archive the plant, keeping its history |
 | `p`            | Switch between procedural and ASCII plants |
-| `d`            | Remove the plant (asks to confirm)  |
+| `d`            | Remove the plant (asks first, and offers to archive instead) |
 | `?`            | All the keys                        |
 | `q` / `esc`    | Quit                                |
 
@@ -74,6 +86,16 @@ With `[` you can go back up to a year: watering, unwatering and notes then apply
 to that day, its soil and mark show on each tile, and the plant panel highlights
 it in the four-week strip. Every change in the TUI can be undone with `u`,
 including deletes and archives.
+
+`a` and `e` open a small form with four fields: name, schedule, goal and plant.
+`tab` moves between them, `←` `→` steps through common choices (daily,
+weekdays, 3/week…; 8 glasses, 20 pages…; each species), or you can type your
+own. A preview shows the plant it will grow into, and the line under the
+fields says what will be planted, or what needs fixing. `enter` saves from any
+field, so a name and `enter` is enough for a daily habit.
+
+Watering rains on the plant, and finishing a habit for the day makes it
+sparkle. When everything is done, the butterfly arrives.
 
 ### From the command line
 
