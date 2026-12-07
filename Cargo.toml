@@ -1,0 +1,20 @@
+[package]
+name = "gardenly"
+version = "0.1.0"
+edition = "2024"
+description = "A terminal habit tracker where every habit is a plant"
+license = "MIT"
+
+[[bin]]
+name = "garden"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.45", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive"] }
+crossterm = "0.28"
+dirs = "7.0.0"
+ratatui = "0.29"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"

@@ -1,0 +1,409 @@
+//! Growth and health are pure functions of a habit's completions and today's
+//! date, which keeps them easy to test.
+
+use chrono::{Datelike, Duration, NaiveDate};
+
+use crate::model::{Garden, Habit};
+use crate::schedule::{Schedule, week_start};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    Seed,
+    Sprout,
+    Young,
+    Mature,
+    Blooming,
+}
+
+impl Stage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::Seed => "seed",
+            Stage::Sprout => "sprout",
+            Stage::Young => "young",
+            Stage::Mature => "mature",
+            Stage::Blooming => "blooming",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    Thriving,
+    Healthy,
+    Thirsty,
+    Wilting,
+    Withered,
+}
+
+impl Health {
+    pub fn label(self) -> &'static str {
+        match self {
+            Health::Thriving => "thriving",
+            Health::Healthy => "healthy",
+            Health::Thirsty => "thirsty",
+            Health::Wilting => "wilting",
+            Health::Withered => "withered",
+        }
+    }
+}
+
+/// Lifetime completions determine size: a plant never shrinks, it wilts.
+pub fn stage(habit: &Habit) -> Stage {
+    match habit.completions.len() {
+        0 => Stage::Seed,
+        1..=2 => Stage::Sprout,
+        3..=9 => Stage::Young,
+        10..=29 => Stage::Mature,
+        _ => Stage::Blooming,
+    }
+}
+
+/// Number of completions needed in the week starting `monday`. The week the
+/// habit was created in only asks for as many days as were left in it.
+fn weekly_target(habit: &Habit, times: u8, monday: NaiveDate) -> usize {
+    let sunday = monday + Duration::days(6);
+    let first = habit.created.max(monday);
+    let available = (sunday - first).num_days() + 1;
+    (times as i64).min(available.max(0)) as usize
+}
+
+fn completions_in_week(habit: &Habit, monday: NaiveDate) -> usize {
+    habit
+        .completions
+        .range(monday..=monday + Duration::days(6))
+        .count()
+}
+
+/// Whether the habit still needs doing today.
+pub fn due_today(habit: &Habit, today: NaiveDate) -> bool {
+    if habit.done_on(today) {
+        return false;
+    }
+    match habit.schedule {
+        Schedule::PerWeek { times } => {
+            let monday = week_start(today);
+            completions_in_week(habit, monday) < weekly_target(habit, times, monday)
+        }
+        ref s => s.is_scheduled(today),
+    }
+}
+
+/// Status summary for one habit. `streak` is in days for daily/day-list
+/// schedules and in weeks for N-per-week schedules (`streak_unit` says which).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub streak: u32,
+    pub streak_unit: &'static str,
+    /// Consecutive recent misses (scheduled days, or failed weeks), not
+    /// counting today, which is still in progress.
+    pub missed: u32,
+    pub health: Health,
+    pub stage: Stage,
+}
+
+pub fn status(habit: &Habit, today: NaiveDate) -> Status {
+    let (streak, missed, unit, behind) = match habit.schedule {
+        Schedule::PerWeek { times } => {
+            let (s, m, behind) = weekly_streak(habit, times, today);
+            (s, m, "wk", behind)
+        }
+        _ => {
+            let (s, m) = daily_streak(habit, today);
+            (s, m, "d", false)
+        }
+    };
+    let health = match (&habit.schedule, missed) {
+        (Schedule::PerWeek { .. }, 0) if behind => Health::Thirsty,
+        (Schedule::PerWeek { .. }, 0) => healthy_or_thriving(streak >= 4),
+        (Schedule::PerWeek { .. }, 1) => Health::Wilting,
+        (Schedule::PerWeek { .. }, _) => Health::Withered,
+        (_, 0) => healthy_or_thriving(streak >= 7),
+        (_, 1) => Health::Thirsty,
+        (_, 2..=3) => Health::Wilting,
+        _ => Health::Withered,
+    };
+    Status {
+        streak,
+        streak_unit: unit,
+        missed,
+        health,
+        stage: stage(habit),
+    }
+}
+
+fn healthy_or_thriving(thriving: bool) -> Health {
+    if thriving {
+        Health::Thriving
+    } else {
+        Health::Healthy
+    }
+}
+
+/// Walk periods newest-first. Leading kept periods form the streak; leading
+/// missed periods are the misses. Stops at the first change.
+fn streak_and_misses(kept: impl Iterator<Item = bool>) -> (u32, u32) {
+    let (mut streak, mut missed) = (0, 0);
+    for k in kept {
+        match (k, streak, missed) {
+            (true, _, 0) => streak += 1,
+            (false, 0, _) => missed += 1,
+            _ => break,
+        }
+    }
+    (streak, missed)
+}
+
+/// Scheduled days from today back to creation. Today counts if done but
+/// never counts as a miss (the day isn't over). Rest days are skipped.
+fn daily_streak(habit: &Habit, today: NaiveDate) -> (u32, u32) {
+    let days = std::iter::successors(Some(today), |d| d.pred_opt())
+        .take_while(|d| *d >= habit.created)
+        .filter(|d| habit.schedule.is_scheduled(*d))
+        .filter(|d| *d != today || habit.done_on(today))
+        .map(|d| habit.done_on(d));
+    streak_and_misses(days)
+}
+
+/// Weeks are judged once they end. The current week adds to the streak when
+/// its target is already met and never counts as a miss. Returns (streak,
+/// missed weeks, whether the current week can no longer reach its target).
+fn weekly_streak(habit: &Habit, times: u8, today: NaiveDate) -> (u32, u32, bool) {
+    let this_monday = week_start(today);
+    let target = weekly_target(habit, times, this_monday);
+    let done = completions_in_week(habit, this_monday);
+    let days_left = 7 - today.weekday().num_days_from_monday() as usize; // incl. today
+    let behind = done < target && target - done > days_left;
+    let current_met = done >= target && target > 0;
+
+    let weeks = std::iter::successors(Some(this_monday), |m| Some(*m - Duration::days(7)))
+        .take_while(|m| *m + Duration::days(6) >= habit.created)
+        .filter(|m| *m != this_monday || current_met)
+        .map(|m| completions_in_week(habit, m) >= weekly_target(habit, times, m));
+    let (streak, missed) = streak_and_misses(weeks);
+    (streak, missed, behind)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weather {
+    Sunny,
+    PartlyCloudy,
+    Cloudy,
+    Rainy,
+}
+
+/// Overall consistency across the garden over the last 7 days (today
+/// included only where it is already done), from 0.0 to 1.0.
+pub fn weekly_consistency(garden: &Garden, today: NaiveDate) -> Option<f64> {
+    let mut expected = 0.0;
+    let mut kept = 0.0;
+    for h in &garden.habits {
+        let mut done_days: f64 = 0.0;
+        let mut window_days: f64 = 0.0;
+        let mut sched_days: f64 = 0.0;
+        for back in 0..7 {
+            let day = today - Duration::days(back);
+            if day < h.created {
+                break;
+            }
+            let done = h.done_on(day);
+            if day == today && !done {
+                continue;
+            }
+            window_days += 1.0;
+            if h.schedule.is_scheduled(day) {
+                sched_days += 1.0;
+            }
+            if done {
+                done_days += 1.0;
+            }
+        }
+        match h.schedule {
+            Schedule::PerWeek { times } => {
+                let want = f64::from(times) * window_days / 7.0;
+                expected += want;
+                kept += done_days.min(want);
+            }
+            _ => {
+                expected += sched_days;
+                kept += done_days.min(sched_days);
+            }
+        }
+    }
+    (expected > 0.0).then(|| kept / expected)
+}
+
+pub fn weather(garden: &Garden, today: NaiveDate) -> Weather {
+    match weekly_consistency(garden, today) {
+        None => Weather::Sunny,
+        Some(r) if r >= 0.8 => Weather::Sunny,
+        Some(r) if r >= 0.55 => Weather::PartlyCloudy,
+        Some(r) if r >= 0.3 => Weather::Cloudy,
+        Some(_) => Weather::Rainy,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Species;
+
+    fn d(m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, m, day).unwrap()
+    }
+
+    fn habit(sched: &str, created: NaiveDate, done: &[NaiveDate]) -> Habit {
+        let mut h = Habit::new("h", Species::Fern, sched.parse().unwrap(), created);
+        h.completions.extend(done.iter().copied());
+        h
+    }
+
+    // 2026-12-07 is a Monday.
+    #[test]
+    fn new_habit_is_healthy_seed() {
+        let h = habit("daily", d(12, 7), &[]);
+        let s = status(&h, d(12, 7));
+        assert_eq!(
+            (s.streak, s.missed, s.health, s.stage),
+            (0, 0, Health::Healthy, Stage::Seed)
+        );
+    }
+
+    #[test]
+    fn today_not_done_does_not_break_streak() {
+        let h = habit("daily", d(12, 1), &[d(12, 4), d(12, 5), d(12, 6)]);
+        let s = status(&h, d(12, 7));
+        assert_eq!((s.streak, s.missed, s.health), (3, 0, Health::Healthy));
+        let mut h2 = h.clone();
+        h2.toggle(d(12, 7));
+        assert_eq!(status(&h2, d(12, 7)).streak, 4);
+    }
+
+    #[test]
+    fn misses_wilt_progressively() {
+        let h = habit("daily", d(11, 1), &[d(12, 1)]);
+        let health = |today| status(&h, today).health;
+        assert_eq!(health(d(12, 2)), Health::Healthy);
+        assert_eq!(health(d(12, 3)), Health::Thirsty);
+        assert_eq!(health(d(12, 4)), Health::Wilting);
+        assert_eq!(health(d(12, 5)), Health::Wilting);
+        assert_eq!(health(d(12, 6)), Health::Withered);
+        assert_eq!(status(&h, d(12, 6)).streak, 0);
+    }
+
+    #[test]
+    fn streak_stops_at_a_gap() {
+        let h = habit("daily", d(11, 1), &[d(12, 1), d(12, 2), d(12, 4), d(12, 5)]);
+        assert_eq!(status(&h, d(12, 6)).streak, 2);
+    }
+
+    #[test]
+    fn thriving_after_a_week() {
+        let done: Vec<_> = (1..=7).map(|i| d(12, i)).collect();
+        let h = habit("daily", d(11, 1), &done);
+        assert_eq!(status(&h, d(12, 7)).health, Health::Thriving);
+    }
+
+    #[test]
+    fn rest_days_do_not_wilt_weekday_habits() {
+        // Done Mon–Fri last week, nothing on the weekend, Monday not yet done.
+        let done = [d(11, 30), d(12, 1), d(12, 2), d(12, 3), d(12, 4)];
+        let h = habit("weekdays", d(11, 1), &done);
+        let s = status(&h, d(12, 7));
+        assert_eq!((s.streak, s.missed, s.health), (5, 0, Health::Healthy));
+        // The same history wilts a daily habit.
+        let daily = habit("daily", d(11, 1), &done);
+        assert_eq!(status(&daily, d(12, 7)).health, Health::Wilting);
+    }
+
+    #[test]
+    fn weekday_habit_due_only_on_weekdays() {
+        let h = habit("weekdays", d(11, 1), &[]);
+        assert!(!due_today(&h, d(12, 6))); // Sunday
+        assert!(due_today(&h, d(12, 7)));
+    }
+
+    #[test]
+    fn per_week_streak_counts_weeks() {
+        // 3/week: met in the weeks of Nov 23 and Nov 30.
+        let done = [
+            d(11, 23),
+            d(11, 25),
+            d(11, 27),
+            d(11, 30),
+            d(12, 2),
+            d(12, 4),
+        ];
+        let h = habit("3/week", d(11, 23), &done);
+        let s = status(&h, d(12, 7));
+        assert_eq!(
+            (s.streak, s.streak_unit, s.missed, s.health),
+            (2, "wk", 0, Health::Healthy)
+        );
+        assert!(due_today(&h, d(12, 7)));
+    }
+
+    #[test]
+    fn per_week_current_week_met_counts_and_stops_being_due() {
+        let done = [d(12, 7), d(12, 8), d(12, 9)];
+        let h = habit("3/week", d(12, 7), &done);
+        let s = status(&h, d(12, 10));
+        assert_eq!(s.streak, 1);
+        assert!(!due_today(&h, d(12, 10)));
+    }
+
+    #[test]
+    fn per_week_missed_week_wilts_and_falling_behind_is_thirsty() {
+        let done = [d(11, 23), d(11, 25), d(11, 27), d(11, 30)];
+        let h = habit("3/week", d(11, 23), &done);
+        let s = status(&h, d(12, 7));
+        assert_eq!((s.streak, s.missed, s.health), (0, 1, Health::Wilting));
+
+        // Fresh week, nothing done by Saturday: 3 needed, 2 days left.
+        let h = habit("3/week", d(11, 30), &[d(11, 30), d(12, 1), d(12, 2)]);
+        assert_eq!(status(&h, d(12, 12)).health, Health::Thirsty);
+        assert_eq!(status(&h, d(12, 10)).health, Health::Healthy);
+    }
+
+    #[test]
+    fn per_week_first_partial_week_is_lenient() {
+        // Created on Saturday: only 2 days were left, so 2 completions met it.
+        let h = habit("3/week", d(12, 5), &[d(12, 5), d(12, 6)]);
+        let s = status(&h, d(12, 7));
+        assert_eq!((s.streak, s.missed), (1, 0));
+    }
+
+    #[test]
+    fn stage_grows_with_completions() {
+        let mut h = habit("daily", d(1, 1), &[]);
+        let mut stages = vec![stage(&h)];
+        for i in 0..30 {
+            h.completions.insert(d(1, 1) + Duration::days(i));
+            stages.push(stage(&h));
+        }
+        assert_eq!(stages[1], Stage::Sprout);
+        assert_eq!(stages[3], Stage::Young);
+        assert_eq!(stages[10], Stage::Mature);
+        assert_eq!(stages[30], Stage::Blooming);
+        assert!(stages.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn weather_follows_consistency() {
+        let today = d(12, 7);
+        let all: Vec<_> = (0..7).map(|i| today - Duration::days(i)).collect();
+        let g = Garden {
+            habits: vec![habit("daily", d(11, 1), &all)],
+        };
+        assert_eq!(weather(&g, today), Weather::Sunny);
+        let g = Garden {
+            habits: vec![habit("daily", d(11, 1), &all[..3])],
+        };
+        assert_eq!(weather(&g, today), Weather::Cloudy);
+        let g = Garden {
+            habits: vec![habit("daily", d(11, 1), &[])],
+        };
+        assert_eq!(weather(&g, today), Weather::Rainy);
+        assert_eq!(weather(&Garden::default(), today), Weather::Sunny);
+    }
+}

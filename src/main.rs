@@ -1,0 +1,300 @@
+mod art;
+mod growth;
+mod model;
+mod schedule;
+mod storage;
+mod ui;
+
+use anyhow::{Result, bail};
+use chrono::{Duration, Local, NaiveDate};
+use clap::{Parser, Subcommand, ValueEnum};
+
+use growth::{Health, due_today, status};
+use model::{Garden, Habit, Species};
+use schedule::Schedule;
+
+/// Terminal Garden: a habit tracker where every habit is a plant.
+/// Run with no arguments to open the garden.
+#[derive(Parser)]
+#[command(name = "garden", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Plant a new habit
+    Add {
+        name: String,
+        /// daily, weekdays, weekends, mon,wed,fri or 3/week
+        #[arg(short, long, default_value = "daily")]
+        schedule: Schedule,
+        /// fern, flower, cactus, sunflower or tree (default: picked from the name)
+        #[arg(long)]
+        species: Option<Species>,
+    },
+    /// Mark habits done (a name prefix is enough: `garden water read`)
+    Water {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[command(flatten)]
+        when: When,
+    },
+    /// Undo a mark
+    Unwater {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[command(flatten)]
+        when: When,
+    },
+    /// List habits with streaks and health
+    List,
+    /// One-line summary for a shell prompt
+    Status {
+        #[arg(short, long, value_enum, default_value_t = Format::Emoji)]
+        format: Format,
+    },
+    /// Remove a habit
+    Remove { name: String },
+    /// Print where the garden is stored
+    Path,
+}
+
+#[derive(clap::Args)]
+struct When {
+    /// Mark yesterday instead of today
+    #[arg(short, long, conflicts_with = "date")]
+    yesterday: bool,
+    /// Mark a specific date (YYYY-MM-DD)
+    #[arg(long)]
+    date: Option<NaiveDate>,
+}
+
+impl When {
+    fn date(&self, today: NaiveDate) -> NaiveDate {
+        match (self.yesterday, self.date) {
+            (true, _) => today - Duration::days(1),
+            (_, Some(d)) => d,
+            _ => today,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    /// 🌱 2/5
+    Emoji,
+    /// garden 2/5
+    Plain,
+    /// {"done":2,"due":3,"total":5,...}
+    Json,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let today = Local::now().date_naive();
+    let result = match cli.command {
+        None => storage::load().and_then(ui::run),
+        Some(cmd) => run_command(cmd, today),
+    };
+    if let Err(e) = result {
+        eprintln!("garden: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run_command(cmd: Command, today: NaiveDate) -> Result<()> {
+    let mut garden = storage::load()?;
+    match cmd {
+        Command::Add {
+            name,
+            schedule,
+            species,
+        } => {
+            if name.trim().is_empty() {
+                bail!("habit name can't be empty");
+            }
+            if garden
+                .habits
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case(name.trim()))
+            {
+                bail!("there is already a habit called '{}'", name.trim());
+            }
+            let species = species.unwrap_or_else(|| Species::for_name(&name));
+            let habit = Habit::new(&name, species, schedule, today);
+            println!(
+                "Planted a {} for '{}' ({}).",
+                habit.species, habit.name, habit.schedule
+            );
+            garden.habits.push(habit);
+            storage::save(&garden)?;
+        }
+        Command::Water { names, when } => {
+            mark(&mut garden, &names, when.date(today), today, true)?;
+            storage::save(&garden)?;
+        }
+        Command::Unwater { names, when } => {
+            mark(&mut garden, &names, when.date(today), today, false)?;
+            storage::save(&garden)?;
+        }
+        Command::List => print_list(&garden, today),
+        Command::Status { format } => println!("{}", prompt_status(&garden, today, format)),
+        Command::Remove { name } => {
+            let i = garden.find(&name).map_err(anyhow::Error::msg)?;
+            let h = garden.habits.remove(i);
+            storage::save(&garden)?;
+            println!("Removed '{}'.", h.name);
+        }
+        Command::Path => println!("{}", storage::garden_path()?.display()),
+    }
+    Ok(())
+}
+
+fn mark(
+    garden: &mut Garden,
+    names: &[String],
+    date: NaiveDate,
+    today: NaiveDate,
+    done: bool,
+) -> Result<()> {
+    if date > today {
+        bail!("can't mark a date in the future");
+    }
+    // Resolve every name first so a typo changes nothing.
+    let idx: Vec<usize> = names
+        .iter()
+        .map(|n| garden.find(n))
+        .collect::<Result<_, _>>()
+        .map_err(anyhow::Error::msg)?;
+    let when = if date == today {
+        String::new()
+    } else {
+        format!(" on {date}")
+    };
+    for i in idx {
+        let h = &mut garden.habits[i];
+        if date < h.created {
+            h.created = date; // backfilling before creation extends the history
+        }
+        let changed = if done {
+            h.completions.insert(date)
+        } else {
+            h.completions.remove(&date)
+        };
+        let verb = match (done, changed) {
+            (true, true) => "Watered",
+            (true, false) => "Already watered",
+            (false, true) => "Unwatered",
+            (false, false) => "Wasn't watered",
+        };
+        let s = status(h, today);
+        println!(
+            "{verb} '{}'{when} · {} {} streak · {}",
+            h.name,
+            s.streak,
+            s.streak_unit,
+            s.health.label()
+        );
+    }
+    Ok(())
+}
+
+fn print_list(garden: &Garden, today: NaiveDate) {
+    if garden.habits.is_empty() {
+        println!("Your garden is empty. Plant something: garden add \"Read\" --schedule daily");
+        return;
+    }
+    let w = garden
+        .habits
+        .iter()
+        .map(|h| h.name.chars().count())
+        .max()
+        .unwrap_or(5)
+        .max(5);
+    println!(
+        "{:<w$}  {:<9}  {:<14}  {:>7}  {:<9}  today",
+        "habit", "species", "schedule", "streak", "health"
+    );
+    for h in &garden.habits {
+        let s = status(h, today);
+        let todays = if h.done_on(today) {
+            "done"
+        } else if due_today(h, today) {
+            "due"
+        } else {
+            "rest"
+        };
+        println!(
+            "{:<w$}  {:<9}  {:<14}  {:>7}  {:<9}  {todays}",
+            h.name,
+            h.species.to_string(),
+            h.schedule.to_string(),
+            format!("{} {}", s.streak, s.streak_unit),
+            s.health.label(),
+        );
+    }
+}
+
+fn prompt_status(garden: &Garden, today: NaiveDate, format: Format) -> String {
+    let done = garden.habits.iter().filter(|h| h.done_on(today)).count();
+    let due = garden.habits.iter().filter(|h| due_today(h, today)).count();
+    let wilting = garden
+        .habits
+        .iter()
+        .filter(|h| matches!(status(h, today).health, Health::Wilting | Health::Withered))
+        .count();
+    let total = done + due;
+    match format {
+        Format::Json => {
+            format!(r#"{{"done":{done},"due":{due},"total":{total},"wilting":{wilting}}}"#)
+        }
+        _ if garden.habits.is_empty() => String::new(),
+        Format::Plain => {
+            let warn = if wilting > 0 {
+                format!(" !{wilting}")
+            } else {
+                String::new()
+            };
+            format!("garden {done}/{total}{warn}")
+        }
+        Format::Emoji => {
+            let icon = if due == 0 {
+                "🌸"
+            } else if wilting > 0 {
+                "🥀"
+            } else {
+                "🌱"
+            };
+            format!("{icon} {done}/{total}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_status_counts_done_and_due() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(); // Monday
+        let mut g = Garden::default();
+        g.habits
+            .push(Habit::new("a", Species::Tree, Schedule::Daily, today));
+        g.habits.push(Habit::new(
+            "b",
+            Species::Tree,
+            "weekends".parse().unwrap(),
+            today,
+        ));
+        g.habits
+            .push(Habit::new("c", Species::Tree, Schedule::Daily, today));
+        g.habits[0].toggle(today);
+        assert_eq!(prompt_status(&g, today, Format::Plain), "garden 1/2");
+        assert_eq!(prompt_status(&g, today, Format::Emoji), "🌱 1/2");
+        g.habits[2].toggle(today);
+        assert_eq!(prompt_status(&g, today, Format::Emoji), "🌸 2/2");
+        assert_eq!(prompt_status(&Garden::default(), today, Format::Emoji), "");
+    }
+}

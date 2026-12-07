@@ -1,0 +1,655 @@
+//! The ratatui garden view.
+
+use std::time::Duration as StdDuration;
+
+use anyhow::Result;
+use chrono::{Duration, Local, NaiveDate, Timelike};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::{DefaultTerminal, Frame};
+
+use crate::art;
+use crate::growth::{self, Health, Weather};
+use crate::model::{Garden, Habit, Species};
+use crate::schedule::Schedule;
+use crate::storage;
+
+const CELL_W: u16 = 15;
+const CELL_H: u16 = 9;
+
+enum Mode {
+    Normal,
+    AddName(String),
+    AddSchedule { name: String, input: String },
+    ConfirmDelete,
+}
+
+struct App {
+    garden: Garden,
+    selected: usize,
+    mode: Mode,
+    message: Option<String>,
+    columns: usize,
+    quit: bool,
+}
+
+pub fn run(garden: Garden) -> Result<()> {
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, garden);
+    ratatui::restore();
+    result
+}
+
+fn event_loop(terminal: &mut DefaultTerminal, garden: Garden) -> Result<()> {
+    let mut app = App {
+        garden,
+        selected: 0,
+        mode: Mode::Normal,
+        message: None,
+        columns: 1,
+        quit: false,
+    };
+    while !app.quit {
+        terminal.draw(|f| draw(f, &mut app))?;
+        // Wake up periodically so the clock, sky and date stay current.
+        if event::poll(StdDuration::from_secs(30))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            handle_key(&mut app, key)?;
+        }
+    }
+    Ok(())
+}
+
+fn today() -> NaiveDate {
+    Local::now().date_naive()
+}
+
+fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        app.quit = true;
+        return Ok(());
+    }
+    let n = app.garden.habits.len();
+    match &mut app.mode {
+        Mode::Normal => {
+            app.message = None;
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => app.quit = true,
+                KeyCode::Left | KeyCode::Char('h') => app.selected = app.selected.saturating_sub(1),
+                KeyCode::Right | KeyCode::Char('l') if n > 0 => {
+                    app.selected = (app.selected + 1).min(n - 1)
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.selected = app.selected.saturating_sub(app.columns)
+                }
+                KeyCode::Down | KeyCode::Char('j') if n > 0 => {
+                    app.selected = (app.selected + app.columns).min(n - 1)
+                }
+                KeyCode::Char(' ') | KeyCode::Enter if n > 0 => {
+                    let h = &mut app.garden.habits[app.selected];
+                    let done = h.toggle(today());
+                    app.message = Some(if done {
+                        format!("Watered {}.", h.name)
+                    } else {
+                        format!("Unwatered {}.", h.name)
+                    });
+                    storage::save(&app.garden)?;
+                }
+                KeyCode::Char('a') => app.mode = Mode::AddName(String::new()),
+                KeyCode::Char('s') if n > 0 => {
+                    let h = &mut app.garden.habits[app.selected];
+                    let i = Species::ALL
+                        .iter()
+                        .position(|s| *s == h.species)
+                        .unwrap_or(0);
+                    h.species = Species::ALL[(i + 1) % Species::ALL.len()];
+                    app.message = Some(format!("{} is now a {}.", h.name, h.species));
+                    storage::save(&app.garden)?;
+                }
+                KeyCode::Char('d') if n > 0 => app.mode = Mode::ConfirmDelete,
+                _ => {}
+            }
+        }
+        Mode::ConfirmDelete => {
+            if key.code == KeyCode::Char('y') {
+                let h = app.garden.habits.remove(app.selected);
+                app.selected = app.selected.min(app.garden.habits.len().saturating_sub(1));
+                app.message = Some(format!("Removed {}.", h.name));
+                storage::save(&app.garden)?;
+            }
+            app.mode = Mode::Normal;
+        }
+        Mode::AddName(input) => match key.code {
+            KeyCode::Esc => app.mode = Mode::Normal,
+            KeyCode::Enter => {
+                let name = input.trim().to_string();
+                if name.is_empty() {
+                    app.mode = Mode::Normal;
+                } else if app
+                    .garden
+                    .habits
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case(&name))
+                {
+                    app.message = Some(format!("There is already a habit called '{name}'."));
+                } else {
+                    app.mode = Mode::AddSchedule {
+                        name,
+                        input: String::new(),
+                    };
+                }
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) => input.push(c),
+            _ => {}
+        },
+        Mode::AddSchedule { name, input } => match key.code {
+            KeyCode::Esc => app.mode = Mode::Normal,
+            KeyCode::Enter => {
+                let text = if input.trim().is_empty() {
+                    "daily"
+                } else {
+                    input.as_str()
+                };
+                match text.parse::<Schedule>() {
+                    Ok(schedule) => {
+                        let habit = Habit::new(name, Species::for_name(name), schedule, today());
+                        app.message =
+                            Some(format!("Planted a {} for {}.", habit.species, habit.name));
+                        app.garden.habits.push(habit);
+                        app.selected = app.garden.habits.len() - 1;
+                        app.mode = Mode::Normal;
+                        storage::save(&app.garden)?;
+                    }
+                    Err(e) => app.message = Some(e),
+                }
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) => input.push(c),
+            _ => {}
+        },
+    }
+    Ok(())
+}
+
+fn draw(f: &mut Frame, app: &mut App) {
+    let today = today();
+    let [sky, garden, details, footer] = Layout::vertical([
+        Constraint::Length(6),
+        Constraint::Min(CELL_H),
+        Constraint::Length(7),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+    draw_sky(f, sky, &app.garden, today);
+    draw_garden(f, garden, app, today);
+    draw_details(f, details, app, today);
+    draw_footer(f, footer, app);
+}
+
+// ---------- sky: weather from the week's consistency, day/night from the clock
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Night,
+    Dawn,
+    Day,
+    Dusk,
+}
+
+fn phase(hour: u32) -> Phase {
+    match hour {
+        5..=6 => Phase::Dawn,
+        7..=17 => Phase::Day,
+        18..=20 => Phase::Dusk,
+        _ => Phase::Night,
+    }
+}
+
+fn draw_sky(f: &mut Frame, area: Rect, garden: &Garden, today: NaiveDate) {
+    let now = Local::now();
+    // GARDEN_HOUR=22 previews the night sky without waiting for it.
+    let hour = std::env::var("GARDEN_HOUR")
+        .ok()
+        .and_then(|h| h.parse().ok())
+        .unwrap_or(now.hour());
+    let phase = phase(hour);
+    let weather = growth::weather(garden, today);
+    let bg = match phase {
+        Phase::Night => Color::Rgb(14, 18, 48),
+        Phase::Dawn => Color::Rgb(214, 132, 96),
+        Phase::Day => match weather {
+            Weather::Sunny | Weather::PartlyCloudy => Color::Rgb(84, 148, 214),
+            _ => Color::Rgb(112, 128, 144),
+        },
+        Phase::Dusk => Color::Rgb(116, 64, 112),
+    };
+    let weather_label = match weather {
+        Weather::Sunny => "sunny",
+        Weather::PartlyCloudy => "partly cloudy",
+        Weather::Cloudy => "cloudy",
+        Weather::Rainy => "rainy",
+    };
+    let pct = growth::weekly_consistency(garden, today)
+        .map(|r| format!(" · {:.0}% kept", r * 100.0))
+        .unwrap_or_default();
+    let title = format!(
+        " Terminal Garden · {} · {}{} · {} ",
+        today.format("%a %-d %b"),
+        weather_label,
+        pct,
+        now.format("%H:%M")
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(title)
+        .style(Style::default().bg(bg).fg(Color::White));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let (w, h) = (inner.width as usize, inner.height as usize);
+    let base = Style::default().bg(bg);
+    let mut grid = vec![vec![(' ', base); w]; h];
+    if matches!(phase, Phase::Night) {
+        for (y, row) in grid.iter_mut().enumerate() {
+            for (x, cell) in row.iter_mut().enumerate() {
+                // Cheap integer hash so the stars don't line up.
+                let mut n =
+                    (x as u32).wrapping_mul(0x9E37_79B9) ^ (y as u32).wrapping_mul(0x85EB_CA6B);
+                n ^= n >> 15;
+                n = n.wrapping_mul(0x2C1B_3C6D);
+                n ^= n >> 12;
+                if n.is_multiple_of(23) {
+                    let c = if n.is_multiple_of(3) { '*' } else { '.' };
+                    *cell = (c, base.fg(Color::Rgb(220, 220, 170)));
+                }
+            }
+        }
+    }
+
+    // Stamp art onto the sky. Opaque art also paints the spaces between a
+    // row's first and last glyph, so clouds hide what is behind them.
+    let mut stamp = |rows: &[&str], x: usize, y: usize, style: Style, opaque: bool| {
+        for (dy, row) in rows.iter().enumerate() {
+            let chars: Vec<char> = row.chars().collect();
+            let first = chars.iter().position(|c| *c != ' ').unwrap_or(0);
+            let last = chars.iter().rposition(|c| *c != ' ').unwrap_or(0);
+            for (dx, &c) in chars.iter().enumerate() {
+                let inside = opaque && dx >= first && dx <= last;
+                if (c != ' ' || inside) && y + dy < h && x + dx < w {
+                    grid[y + dy][x + dx] = (c, style);
+                }
+            }
+        }
+    };
+
+    let body_w = art::SUN[0].len();
+    let body_x = match phase {
+        Phase::Dawn => 2,
+        Phase::Day => w.saturating_sub(body_w) / 2,
+        Phase::Dusk | Phase::Night => w.saturating_sub(body_w + 2),
+    };
+    if weather != Weather::Rainy {
+        match phase {
+            Phase::Night => stamp(
+                &art::MOON,
+                body_x,
+                0,
+                base.fg(Color::Rgb(240, 240, 210)),
+                false,
+            ),
+            Phase::Dawn => stamp(
+                &art::SUN,
+                body_x,
+                0,
+                base.fg(Color::Rgb(255, 200, 80)),
+                false,
+            ),
+            Phase::Day => stamp(
+                &art::SUN,
+                body_x,
+                0,
+                base.fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                false,
+            ),
+            Phase::Dusk => stamp(
+                &art::SUN,
+                body_x,
+                0,
+                base.fg(Color::Rgb(255, 120, 60)),
+                false,
+            ),
+        }
+    }
+
+    let clouds = match weather {
+        Weather::Sunny => 0,
+        Weather::PartlyCloudy => 1,
+        Weather::Cloudy | Weather::Rainy => 4,
+    };
+    let cloud_style = match weather {
+        Weather::Rainy => base.fg(Color::Rgb(170, 170, 180)),
+        _ => base.fg(Color::White),
+    };
+    let cw = art::CLOUD[0].len();
+    if weather == Weather::PartlyCloudy {
+        // One cloud drifting across the sun, which peeks out on the left.
+        let x = if body_x > w / 2 {
+            body_x.saturating_sub(cw - 4)
+        } else {
+            body_x + 4
+        };
+        stamp(
+            &art::CLOUD,
+            x.min(w.saturating_sub(cw)),
+            1,
+            cloud_style,
+            true,
+        );
+    } else {
+        for i in 0..clouds {
+            let x = (w * (2 * i + 1)) / (2 * clouds).max(1);
+            let y = if weather == Weather::Rainy { 0 } else { i % 2 };
+            stamp(&art::CLOUD, x.saturating_sub(cw / 2), y, cloud_style, true);
+        }
+    }
+    if weather == Weather::Rainy && h > 3 {
+        for x in (1..w).step_by(3) {
+            if grid[3][x].0 == ' ' {
+                grid[3][x] = ('/', base.fg(Color::Rgb(140, 180, 255)));
+            }
+        }
+    }
+
+    let lines: Vec<Line> = grid
+        .into_iter()
+        .map(|row| {
+            Line::from(
+                row.into_iter()
+                    .map(|(c, s)| Span::styled(c.to_string(), s))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+// ---------- garden grid
+
+fn health_color(h: Health) -> Color {
+    match h {
+        Health::Thriving => Color::LightGreen,
+        Health::Healthy => Color::Green,
+        Health::Thirsty => Color::Rgb(190, 200, 80),
+        Health::Wilting => Color::Rgb(176, 130, 60),
+        Health::Withered => Color::DarkGray,
+    }
+}
+
+fn bloom_color(s: Species) -> Color {
+    match s {
+        Species::Flower => Color::LightMagenta,
+        Species::Sunflower => Color::Yellow,
+        Species::Cactus => Color::LightRed,
+        Species::Tree => Color::Rgb(255, 170, 200),
+        Species::Fern => Color::LightGreen,
+    }
+}
+
+fn draw_garden(f: &mut Frame, area: Rect, app: &mut App, today: NaiveDate) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" garden ");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if app.garden.habits.is_empty() {
+        let msg = Paragraph::new(vec![
+            Line::from(""),
+            Line::from("  Bare soil. Press  a  to plant your first habit."),
+            Line::from(""),
+            Line::from("  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~")
+                .style(Style::default().fg(Color::Rgb(120, 80, 40))),
+        ]);
+        f.render_widget(msg, inner);
+        return;
+    }
+
+    let cols = (inner.width / CELL_W).max(1) as usize;
+    let rows_visible = (inner.height / CELL_H).max(1) as usize;
+    app.columns = cols;
+    let sel_row = app.selected / cols;
+    let first_row = sel_row.saturating_sub(rows_visible - 1);
+
+    for (i, habit) in app.garden.habits.iter().enumerate() {
+        let row = i / cols;
+        if row < first_row || row >= first_row + rows_visible {
+            continue;
+        }
+        let x = inner.x + (i % cols) as u16 * CELL_W;
+        let y = inner.y + (row - first_row) as u16 * CELL_H;
+        let cell = Rect::new(
+            x,
+            y,
+            CELL_W.min(inner.right() - x),
+            CELL_H.min(inner.bottom() - y),
+        );
+        draw_plant(f, cell, habit, i == app.selected, today);
+    }
+}
+
+fn draw_plant(f: &mut Frame, area: Rect, habit: &Habit, selected: bool, today: NaiveDate) {
+    let st = growth::status(habit, today);
+    let border = if selected {
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Rgb(60, 60, 60))
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(if selected {
+            BorderType::Thick
+        } else {
+            BorderType::Rounded
+        })
+        .border_style(border);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let stem = Style::default().fg(health_color(st.health));
+    let bloom = match st.health {
+        Health::Thriving | Health::Healthy | Health::Thirsty => {
+            Style::default().fg(bloom_color(habit.species))
+        }
+        _ => stem,
+    };
+    let pad = (inner.width as usize).saturating_sub(art::PLANT_W) / 2;
+    let mut lines: Vec<Line> = art::plant(habit.species, st.stage)
+        .iter()
+        .map(|row| {
+            let row = art::apply_health(row, st.health);
+            let mut spans = vec![Span::raw(" ".repeat(pad))];
+            spans.extend(row.chars().map(|c| {
+                let s = if "@O*o".contains(c) { bloom } else { stem };
+                Span::styled(c.to_string(), s)
+            }));
+            Line::from(spans)
+        })
+        .collect();
+
+    let done = habit.done_on(today);
+    let soil = if done {
+        Color::Rgb(110, 70, 40)
+    } else {
+        Color::Rgb(150, 110, 70)
+    };
+    let soil_char = if done { "≈" } else { "~" };
+    lines.push(Line::styled(
+        soil_char.repeat(inner.width as usize),
+        Style::default().fg(soil),
+    ));
+
+    let name: String = habit.name.chars().take(inner.width as usize).collect();
+    let name_style = if done {
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    lines.push(Line::styled(name, name_style).centered());
+    let mark = if done {
+        "✓"
+    } else if growth::due_today(habit, today) {
+        "○"
+    } else {
+        "–"
+    };
+    lines.push(
+        Line::from(vec![
+            Span::styled(
+                mark,
+                Style::default().fg(if done { Color::LightGreen } else { Color::Gray }),
+            ),
+            Span::raw(format!(" {}{}", st.streak, st.streak_unit)),
+        ])
+        .centered(),
+    );
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+// ---------- details for the selected plant
+
+fn draw_details(f: &mut Frame, area: Rect, app: &App, today: NaiveDate) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" plant ");
+    let Some(h) = app.garden.habits.get(app.selected) else {
+        f.render_widget(block, area);
+        return;
+    };
+    let st = growth::status(h, today);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                h.name.clone(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                "  ·  {} {}  ·  {}",
+                st.stage.label(),
+                h.species,
+                h.schedule
+            )),
+        ]),
+        Line::from(vec![
+            Span::raw("streak "),
+            Span::styled(
+                format!("{} {}", st.streak, st.streak_unit),
+                Style::default().fg(Color::LightGreen),
+            ),
+            Span::raw("  ·  health "),
+            Span::styled(
+                st.health.label(),
+                Style::default().fg(health_color(st.health)),
+            ),
+            Span::raw(format!("  ·  {} total", h.completions.len())),
+        ]),
+    ];
+    // Last four weeks: ● done, · missed, ' ' rest day, oldest first.
+    let days = 28;
+    let mut strip = vec![Span::raw("last 4 weeks ")];
+    for back in (0..days).rev() {
+        let d = today - Duration::days(back);
+        let (c, s) = if d < h.created {
+            (" ", Style::default())
+        } else if h.done_on(d) {
+            ("●", Style::default().fg(Color::LightGreen))
+        } else if d == today {
+            ("○", Style::default().fg(Color::Gray))
+        } else if h.schedule.is_scheduled(d) && !matches!(h.schedule, Schedule::PerWeek { .. }) {
+            ("·", Style::default().fg(Color::Rgb(200, 90, 70)))
+        } else {
+            ("·", Style::default().fg(Color::DarkGray))
+        };
+        strip.push(Span::styled(c, s));
+    }
+    lines.push(Line::from(strip));
+    let hint = match st.health {
+        Health::Thirsty => "It's getting thirsty.",
+        Health::Wilting => "It's wilting. A little water brings it back.",
+        Health::Withered => "Withered, but the roots are alive: water it to revive it.",
+        Health::Thriving => "Thriving!",
+        Health::Healthy => "",
+    };
+    lines.push(Line::styled(
+        hint,
+        Style::default()
+            .fg(Color::Gray)
+            .add_modifier(Modifier::ITALIC),
+    ));
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
+    let accent = Style::default().fg(Color::Black).bg(Color::Green);
+    let line = match &app.mode {
+        Mode::AddName(input) => Line::from(vec![
+            Span::styled(" new habit ", accent),
+            Span::raw(format!(" name: {input}█   (enter: next, esc: cancel)")),
+        ]),
+        Mode::AddSchedule { input, .. } => Line::from(vec![
+            Span::styled(" schedule ", accent),
+            Span::raw(format!(
+                " {input}█   daily · weekdays · mon,wed,fri · 3/week  [daily]"
+            )),
+        ]),
+        Mode::ConfirmDelete => Line::from(vec![
+            Span::styled(" delete ", Style::default().fg(Color::Black).bg(Color::Red)),
+            Span::raw(format!(
+                " remove '{}'? y to confirm",
+                app.garden
+                    .habits
+                    .get(app.selected)
+                    .map(|h| h.name.as_str())
+                    .unwrap_or("")
+            )),
+        ]),
+        Mode::Normal => Line::from(vec![Span::raw(
+            " ←↑↓→ move · space water · a add · s species · d delete · q quit",
+        )])
+        .style(Style::default().fg(Color::Gray)),
+    };
+    let line = match (&app.message, &app.mode) {
+        (Some(m), Mode::Normal) => {
+            Line::styled(format!(" {m}"), Style::default().fg(Color::LightGreen))
+        }
+        (Some(m), _) => {
+            let mut l = line;
+            l.push_span(Span::styled(
+                format!("  {m}"),
+                Style::default().fg(Color::LightRed),
+            ));
+            l
+        }
+        _ => line,
+    };
+    f.render_widget(Paragraph::new(line), area);
+}
